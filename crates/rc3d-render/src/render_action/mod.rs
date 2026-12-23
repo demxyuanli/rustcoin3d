@@ -1,5 +1,5 @@
 use rc3d_core::math::{Mat4, Vec3, Vec4};
-use rc3d_core::{Appearance, DisplayMode, EdgeStyle, NodeId};
+use rc3d_core::{Appearance, DisplayMode, NodeId};
 use rc3d_scene::{
     billboard_facing, scene_traverse, ChildPolicy, LightData, LightType, MaterialElement, NodeData, NodeEntry,
     SceneGraph, SceneVisitor, SeparatorPolicy, State, TraversalMatrices,
@@ -11,6 +11,10 @@ use std::sync::Arc;
 
 use crate::material_library::MaterialLibrary;
 use crate::vertex::Vertex;
+use rc3d_core::fidelity::{
+    EdgeOverlaySource, EdgeSource, GeometryFidelity, MeshEdgeDerive, NormalSource,
+};
+use rc3d_core::geometry_spec::{GeometrySpec, GeometrySpecKey, GeometrySpecRequest};
 
 // Re-export shape_cache items for backwards compatibility via crate::render_action::
 pub use crate::shape_cache::{
@@ -29,16 +33,7 @@ pub use crate::traversal::{
     TraversalChunk,
 };
 
-fn material_element_for_node(
-    mat: &rc3d_scene::MaterialNode,
-    entry_name: Option<&str>,
-    library: Option<&MaterialLibrary>,
-) -> MaterialElement {
-    let src = if let (Some(name), Some(lib)) = (entry_name, library) {
-        lib.get(name).unwrap_or(mat)
-    } else {
-        mat
-    };
+fn material_element_from_node(src: &rc3d_scene::MaterialNode) -> MaterialElement {
     MaterialElement {
         diffuse: src.diffuse_color,
         ambient: src.ambient_color,
@@ -47,13 +42,16 @@ fn material_element_for_node(
         base_color: src.base_color,
         metallic: src.metallic,
         roughness: src.roughness,
-        albedo_texture: src.albedo_texture.clone(),
-        normal_texture: src.normal_texture.clone(),
+        albedo_texture: src.albedo_texture.as_deref().map(Arc::<str>::from),
+        normal_texture: src.normal_texture.as_deref().map(Arc::<str>::from),
         opacity: src.opacity,
         emissive_color: src.emissive_color,
-        emissive_texture: src.emissive_texture.clone(),
-        metallic_roughness_texture: src.metallic_roughness_texture.clone(),
-        occlusion_texture: src.occlusion_texture.clone(),
+        emissive_texture: src.emissive_texture.as_deref().map(Arc::<str>::from),
+        metallic_roughness_texture: src
+            .metallic_roughness_texture
+            .as_deref()
+            .map(Arc::<str>::from),
+        occlusion_texture: src.occlusion_texture.as_deref().map(Arc::<str>::from),
         alpha_mode: src.alpha_mode,
         alpha_cutoff: src.alpha_cutoff,
         double_sided: src.double_sided,
@@ -73,9 +71,76 @@ fn material_element_for_node(
         toon_steps: src.toon_steps,
         visualize_normals: src.visualize_normals,
         visualize_depth: src.visualize_depth,
-        custom_wgsl: src.custom_wgsl.clone(),
+        custom_wgsl: src.custom_wgsl.as_deref().map(Arc::<str>::from),
         custom_uniforms: src.custom_uniforms,
     }
+}
+
+fn material_element_for_node(
+    mat: &rc3d_scene::MaterialNode,
+    entry_name: Option<&str>,
+    library: Option<&MaterialLibrary>,
+) -> MaterialElement {
+    let src = if let (Some(name), Some(lib)) = (entry_name, library) {
+        lib.get(name).unwrap_or(mat)
+    } else {
+        mat
+    };
+    material_element_from_node(src)
+}
+
+fn hash_material_node(mat: &rc3d_scene::MaterialNode) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn hash_vec3(v: Vec3, h: &mut impl Hasher) {
+        v.x.to_bits().hash(h);
+        v.y.to_bits().hash(h);
+        v.z.to_bits().hash(h);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_vec3(mat.diffuse_color, &mut h);
+    hash_vec3(mat.ambient_color, &mut h);
+    hash_vec3(mat.specular_color, &mut h);
+    mat.shininess.to_bits().hash(&mut h);
+    hash_vec3(mat.base_color, &mut h);
+    mat.metallic.to_bits().hash(&mut h);
+    mat.roughness.to_bits().hash(&mut h);
+    mat.albedo_texture.hash(&mut h);
+    mat.normal_texture.hash(&mut h);
+    mat.opacity.to_bits().hash(&mut h);
+    hash_vec3(mat.emissive_color, &mut h);
+    mat.emissive_texture.hash(&mut h);
+    mat.metallic_roughness_texture.hash(&mut h);
+    mat.occlusion_texture.hash(&mut h);
+    std::mem::discriminant(&mat.alpha_mode).hash(&mut h);
+    mat.alpha_cutoff.to_bits().hash(&mut h);
+    mat.double_sided.hash(&mut h);
+    mat.anisotropic.to_bits().hash(&mut h);
+    mat.clearcoat_factor.to_bits().hash(&mut h);
+    mat.clearcoat_roughness.to_bits().hash(&mut h);
+    mat.specular_factor.to_bits().hash(&mut h);
+    hash_vec3(mat.specular_color_factor, &mut h);
+    mat.transmission_factor.to_bits().hash(&mut h);
+    mat.ior.to_bits().hash(&mut h);
+    hash_vec3(mat.sheen_color, &mut h);
+    mat.sheen_roughness.to_bits().hash(&mut h);
+    mat.iridescence_factor.to_bits().hash(&mut h);
+    mat.iridescence_ior.to_bits().hash(&mut h);
+    mat.iridescence_thickness_min.to_bits().hash(&mut h);
+    mat.iridescence_thickness_max.to_bits().hash(&mut h);
+    mat.toon_steps.to_bits().hash(&mut h);
+    mat.visualize_normals.hash(&mut h);
+    mat.visualize_depth.hash(&mut h);
+    mat.light_group.hash(&mut h);
+    mat.custom_wgsl.hash(&mut h);
+    mat.custom_uniforms.map(f32::to_bits).hash(&mut h);
+    h.finish()
+}
+
+/// Memoized MaterialElement for a Material node; rebuilt only when the
+/// resolved source material content changes.
+struct CachedNodeMaterial {
+    source_hash: u64,
+    element: MaterialElement,
 }
 
 mod draw_call;
@@ -146,9 +211,20 @@ impl TextureTableTarget {
     }
 }
 
+/// Active geometry-property nodes for the current Separator scope.
+/// Vertex buffers are borrowed from the graph at consumption time rather than
+/// cloned into `State` on every traversal.
+#[derive(Clone, Copy, Default)]
+struct PropertyScope {
+    coordinate: Option<NodeId>,
+    normal: Option<NodeId>,
+    texture_coordinate2: Option<NodeId>,
+}
+
 /// Traverses the scene graph, accumulates state, and collects draw calls.
 pub struct RenderCollector {
     pub state: State,
+    property_stack: Vec<PropertyScope>,
     pub draw_calls: Vec<DrawCall>,
     pub camera_pos: Vec3,
     pub view_matrix: Mat4,
@@ -157,6 +233,11 @@ pub struct RenderCollector {
     pub global_display_mode: DisplayMode,
     pub material_library: Option<MaterialLibrary>,
     mesh_cache: HashMap<ShapeKey, CachedShapeData>,
+    material_node_cache: HashMap<NodeId, CachedNodeMaterial>,
+    /// Cache of decoded geometry documents received through the data spec.
+    pub geometry_spec_cache: crate::spec_adapter::GeometrySpecCache,
+    /// Bumped on explicit cache invalidation so static-frame caches re-traverse.
+    mesh_cache_revision: u64,
     pub light_sets: crate::light_set::LightSetTable,
     /// Optional flat-cache to populate during traversal.
     /// Wrapped for Send-safety; only valid during single-threaded traversal.
@@ -180,6 +261,7 @@ impl RenderCollector {
     pub fn new() -> Self {
         Self {
             state: State::new(),
+            property_stack: vec![PropertyScope::default()],
             draw_calls: Vec::new(),
             camera_pos: Vec3::new(0.0, 0.0, 5.0),
             view_matrix: Mat4::IDENTITY,
@@ -188,6 +270,9 @@ impl RenderCollector {
             global_display_mode: DisplayMode::ShadedWithEdges,
             material_library: None,
             mesh_cache: HashMap::new(),
+            material_node_cache: HashMap::new(),
+            geometry_spec_cache: crate::spec_adapter::GeometrySpecCache::default(),
+            mesh_cache_revision: 0,
             light_sets: crate::light_set::LightSetTable::new(),
             cache_ptr: CacheTarget::null(),
             texture_table_ptr: TextureTableTarget::null(),
@@ -223,6 +308,48 @@ impl RenderCollector {
         scene_traverse(self, graph, root);
     }
 
+    /// Reset per-frame traversal state (properties, materials, cameras, lights).
+    pub fn reset_traversal_state(&mut self, display_mode: DisplayMode) {
+        self.state = State::new();
+        self.state.set_display_mode(display_mode);
+        self.property_stack.clear();
+        self.property_stack.push(PropertyScope::default());
+    }
+
+    fn current_property_scope(&self) -> PropertyScope {
+        self.property_stack.last().copied().unwrap_or_default()
+    }
+
+    fn coordinate_points<'a>(&self, graph: &'a SceneGraph) -> &'a [Vec3] {
+        let Some(id) = self.current_property_scope().coordinate else {
+            return &[];
+        };
+        match graph.get(id).map(|entry| &entry.data) {
+            Some(NodeData::Coordinate3(coord)) => coord.point.as_slice(),
+            _ => &[],
+        }
+    }
+
+    fn normal_vectors<'a>(&self, graph: &'a SceneGraph) -> &'a [Vec3] {
+        let Some(id) = self.current_property_scope().normal else {
+            return &[];
+        };
+        match graph.get(id).map(|entry| &entry.data) {
+            Some(NodeData::Normal(norm)) => norm.vector.as_slice(),
+            _ => &[],
+        }
+    }
+
+    fn texture_coords<'a>(&self, graph: &'a SceneGraph) -> &'a [[f32; 2]] {
+        let Some(id) = self.current_property_scope().texture_coordinate2 else {
+            return &[];
+        };
+        match graph.get(id).map(|entry| &entry.data) {
+            Some(NodeData::TextureCoordinate2(tex)) => tex.point.as_slice(),
+            _ => &[],
+        }
+    }
+
     /// Push a GpuDrawData entry to the cache from a freshly-built DrawCall.
     /// Called inline during emit to skip the post-traversal conversion step.
     fn emit_to_cache(&self, dc: &DrawCall) {
@@ -255,6 +382,116 @@ impl RenderCollector {
 
     pub fn invalidate_mesh_cache(&mut self) {
         self.mesh_cache.clear();
+        self.material_node_cache.clear();
+        self.geometry_spec_cache.clear();
+        self.mesh_cache_revision = self.mesh_cache_revision.wrapping_add(1);
+    }
+
+    /// Revision bumped whenever the collector's decoded caches are invalidated.
+    #[inline]
+    pub fn cache_revision(&self) -> u64 {
+        self.mesh_cache_revision
+    }
+
+    /// Resolve a Material node into a `MaterialElement`, reusing the cached
+    /// conversion (and its shared `Arc<str>` texture paths) while the resolved
+    /// source material content is unchanged.
+    fn resolve_material_node(
+        &mut self,
+        node: NodeId,
+        mat: &rc3d_scene::MaterialNode,
+        entry_name: Option<&str>,
+    ) -> MaterialElement {
+        let src = if let (Some(name), Some(lib)) = (entry_name, self.material_library.as_ref()) {
+            lib.get(name).unwrap_or(mat)
+        } else {
+            mat
+        };
+        let source_hash = hash_material_node(src);
+        if let Some(cached) = self.material_node_cache.get(&node) {
+            if cached.source_hash == source_hash {
+                return cached.element.clone();
+            }
+        }
+        let element = material_element_from_node(src);
+        self.material_node_cache.insert(
+            node,
+            CachedNodeMaterial {
+                source_hash,
+                element: element.clone(),
+            },
+        );
+        element
+    }
+
+    /// Invalidate decoded data for one geometry-spec identity (all revisions).
+    pub fn invalidate_geometry_spec(&mut self, spec_id: u64) {
+        self.geometry_spec_cache.invalidate_spec(spec_id);
+        self.mesh_cache_revision = self.mesh_cache_revision.wrapping_add(1);
+    }
+
+    /// Reclaim decoded cache entries for older revisions of one geometry spec,
+    /// keeping only `source_revision` (the revision currently attached to the
+    /// scene). Called after a refined GeometrySpec document is written back.
+    pub fn retain_geometry_spec_revision(&mut self, spec_id: u64, source_revision: u64) {
+        self.geometry_spec_cache.retain_revision(spec_id, source_revision);
+    }
+
+    /// Build a plain-data [`GeometrySpecRequest`] from the collector's current
+    /// matrices and state. The request can be handed to an out-of-process or
+    /// separately-linked geometry adapter; this collector never calls one.
+    pub fn geometry_spec_request(
+        &self,
+        viewport: (f32, f32),
+        light_dir: Vec3,
+        quality_scale: f32,
+    ) -> GeometrySpecRequest {
+        let model = self.state.model_matrix();
+        let mvp = self.state.projection_matrix() * self.state.view_matrix() * model;
+        GeometrySpecRequest {
+            mvp,
+            viewport,
+            camera_pos: self.camera_pos,
+            light_dir,
+            policy: rc3d_core::fidelity::FidelityPolicy {
+                feature_crease_deg: feature_crease_angle(),
+                ..Default::default()
+            },
+            quality_scale,
+        }
+    }
+
+    /// Emit one draw call from a canonical [`GeometrySpec`] data document.
+    ///
+    /// The document is decoded by the render-side adapter and cached by its
+    /// own identity (`spec_id`, `source_revision`, schema version, content
+    /// hash). No geometry engine or provider object is touched.
+    pub fn collect_geometry_spec(
+        &mut self,
+        spec: &GeometrySpec,
+        selected: bool,
+        node_type_label: &str,
+    ) -> Option<GeometrySpecKey> {
+        if spec.is_empty() {
+            return None;
+        }
+        let (key, decoded) = self.geometry_spec_cache.acquire(spec);
+        if decoded.is_empty() {
+            return None;
+        }
+        self.emit_draw_call_with_cached_aabb(
+            decoded.vertices.clone(),
+            Some(decoded.indices.clone()),
+            decoded.edge_feature.clone(),
+            decoded.edge_full.clone(),
+            decoded.edge_silhouette.clone(),
+            decoded.local_aabb.clone(),
+            None,
+            selected,
+            node_type_label,
+            decoded.fidelity,
+        );
+        Some(key)
     }
 
     pub fn set_hidden_nodes(&mut self, hidden_nodes: &HashSet<NodeId>) {

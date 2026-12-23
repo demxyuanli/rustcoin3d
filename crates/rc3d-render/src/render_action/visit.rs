@@ -1,10 +1,15 @@
 impl SceneVisitor for RenderCollector {
     fn enter_separator(&mut self) {
         self.state.push_all();
+        let scope = self.current_property_scope();
+        self.property_stack.push(scope);
     }
 
     fn leave_separator(&mut self) {
         self.state.pop_all();
+        if self.property_stack.len() > 1 {
+            self.property_stack.pop();
+        }
     }
 
     fn appearance(&self) -> Appearance {
@@ -174,7 +179,7 @@ NodeData::AnnotationSet(ann) => {
                 ChildPolicy::Skip
             }
             NodeData::IndexedLineSet(ils) => {
-                let coord = self.state.coordinate();
+                let points = self.coordinate_points(graph);
                 let mvp = self.state.projection_matrix() * self.state.view_matrix() * self.state.model_matrix();
                 let mut edge_positions: Vec<[f32; 3]> = Vec::new();
                 let mut aabb = rc3d_core::Aabb::empty();
@@ -182,8 +187,8 @@ NodeData::AnnotationSet(ann) => {
                     if i + 1 < ils.coord_index.len() {
                         let a = ils.coord_index[i].max(0) as usize;
                         let b = ils.coord_index[i + 1].max(0) as usize;
-                        if a < coord.points.len() && b < coord.points.len() {
-                            let pa = coord.points[a]; let pb = coord.points[b];
+                        if a < points.len() && b < points.len() {
+                            let pa = points[a]; let pb = points[b];
                             edge_positions.push([pa.x, pa.y, pa.z]);
                             edge_positions.push([pb.x, pb.y, pb.z]);
                             aabb = aabb.union(&rc3d_core::Aabb::from_point(pa));
@@ -200,6 +205,7 @@ NodeData::AnnotationSet(ann) => {
                         camera_pos: self.camera_pos,
                         aabb: Some(aabb),
                         overlay_color: Some(ils.color),
+                        fidelity: GeometryFidelity::line_set(),
                         node_type_label: Arc::from("IndexedLineSet"),
                         is_overlay: self.inside_annotation,
                         ..Default::default()
@@ -223,20 +229,26 @@ NodeData::SkinnedMesh(sm) => {
                 self.state.clear_skinned_mesh();
                 ChildPolicy::Skip
             }
-NodeData::Coordinate3(coord) => {
-                self.state.set_coordinate(coord.point.clone());
+NodeData::Coordinate3(_) => {
+                if let Some(scope) = self.property_stack.last_mut() {
+                    scope.coordinate = Some(node);
+                }
                 ChildPolicy::Skip
             }
-NodeData::TextureCoordinate2(tex) => {
-                self.state.set_texture_coordinate2(tex.point.clone());
+NodeData::TextureCoordinate2(_) => {
+                if let Some(scope) = self.property_stack.last_mut() {
+                    scope.texture_coordinate2 = Some(node);
+                }
                 ChildPolicy::Skip
             }
-NodeData::Normal(norm) => {
-                self.state.set_normal(norm.vector.clone());
+NodeData::Normal(_) => {
+                if let Some(scope) = self.property_stack.last_mut() {
+                    scope.normal = Some(node);
+                }
                 ChildPolicy::Skip
             }
 NodeData::Material(mat) => {
-                let el = material_element_for_node(mat, entry.name.as_deref(), self.material_library.as_ref());
+                let el = self.resolve_material_node(node, mat, entry.name.as_deref());
                 self.state.set_material(el);
                 ChildPolicy::Skip
             }
@@ -354,7 +366,7 @@ NodeData::PointLight(light) => {
                 mat.metallic = 0.0;
                 mat.roughness = 1.0;
                 if !sprite.texture_path.is_empty() {
-                    mat.albedo_texture = Some(sprite.texture_path.clone());
+                    mat.albedo_texture = Some(Arc::<str>::from(sprite.texture_path.as_str()));
                 }
                 self.state.set_material(mat);
                 self.emit_cached_shape(
@@ -371,20 +383,21 @@ NodeData::PointLight(light) => {
                 ChildPolicy::Skip
             }
             NodeData::Triangle(_) => {
-                let coord = self.state.coordinate();
-                if coord.points.len() < 3 {
+                let points = self.coordinate_points(graph);
+                if points.len() < 3 {
                     return ChildPolicy::Skip;
                 }
-                let normals = self.state.normal();
-                let face_n = if normals.vectors.len() >= 3 {
-                    normals.vectors[..3].to_vec()
+                let normals = self.normal_vectors(graph);
+                let has_normals = normals.len() >= 3;
+                let face_n = if has_normals {
+                    normals[..3].to_vec()
                 } else {
-                    let c = (coord.points[1] - coord.points[0])
-                        .cross(coord.points[2] - coord.points[0]);
+                    let c = (points[1] - points[0])
+                        .cross(points[2] - points[0]);
                     let n = rc3d_core::utils::math::safe_normalize(c, Vec3::Y);
                     vec![n, n, n]
                 };
-                let positions = vec![coord.points[0], coord.points[1], coord.points[2]];
+                let positions = vec![points[0], points[1], points[2]];
                 let mut mesh = rc3d_mesh::TriangleMesh::from_tris(&positions);
                 mesh.compute_tangents();
                 let edge_feature = mesh.edge_line_positions_feature(
@@ -399,6 +412,7 @@ NodeData::PointLight(light) => {
                         normal: n,
                         texcoord: [v[6], v[7]],
                         tangent: [v[8], v[9], v[10], v[11]],
+                        color: [1.0; 4],
                     });
                 }
                 self.emit_draw_call_with_edges(
@@ -408,6 +422,7 @@ NodeData::PointLight(light) => {
                     edge_full,
                     is_selected,
                     node_type_label,
+                    GeometryFidelity::imported_mesh(has_normals),
                 );
                 ChildPolicy::Skip
             }
@@ -426,8 +441,8 @@ NodeData::PointLight(light) => {
                 ChildPolicy::Skip
             }
 NodeData::Sphere(sphere) => {
-                const SLICES: u32 = 24;
-                const STACKS: u32 = 16;
+                const SLICES: u32 = 64;
+                const STACKS: u32 = 32;
                 self.emit_cached_shape(
                     ShapeKey::Sphere {
                         r: sphere.radius.to_bits(),
@@ -441,7 +456,7 @@ NodeData::Sphere(sphere) => {
                 ChildPolicy::Skip
             }
 NodeData::Cone(cone) => {
-                const SEGMENTS: u32 = 24;
+                const SEGMENTS: u32 = 64;
                 self.emit_cached_shape(
                     ShapeKey::Cone {
                         r: cone.bottom_radius.to_bits(),
@@ -455,7 +470,7 @@ NodeData::Cone(cone) => {
                 ChildPolicy::Skip
             }
 NodeData::Cylinder(cyl) => {
-                const SEGMENTS: u32 = 24;
+                const SEGMENTS: u32 = 64;
                 self.emit_cached_shape(
                     ShapeKey::Cylinder {
                         r: cyl.radius.to_bits(),
@@ -469,8 +484,8 @@ NodeData::Cylinder(cyl) => {
                 ChildPolicy::Skip
             }
 NodeData::Torus(torus) => {
-                const MAJOR_SEGMENTS: u32 = 32;
-                const MINOR_SEGMENTS: u32 = 16;
+                const MAJOR_SEGMENTS: u32 = 64;
+                const MINOR_SEGMENTS: u32 = 32;
                 self.emit_cached_shape(
                     ShapeKey::Torus {
                         major_r: torus.major_radius.to_bits(),
@@ -485,15 +500,81 @@ NodeData::Torus(torus) => {
                 ChildPolicy::Skip
             }
 NodeData::IndexedFaceSet(ifs) => {
-                let coord = self.state.coordinate();
-                if coord.points.is_empty() {
+                // Canonical data-spec path: consume the geometry document
+                // directly; renderer never calls a geometry provider trait.
+                if let Some(spec) = &ifs.geometry_spec {
+                    if spec.is_empty() {
+                        return ChildPolicy::Skip;
+                    }
+                    let (_, decoded) = self.geometry_spec_cache.acquire(spec);
+                    if decoded.is_empty() {
+                        return ChildPolicy::Skip;
+                    }
+                    let edge_feature = clamp_edge_positions(decoded.edge_feature.clone());
+                    let edge_full = clamp_edge_positions(decoded.edge_full.clone());
+                    let edge_silhouette = clamp_edge_positions(decoded.edge_silhouette.clone());
+                    // Material partitions come from the data document's parts
+                    // when present; legacy node groups remain as fallback.
+                    let use_part_groups = !spec.parts.is_empty() && !ifs.materials.is_empty();
+                    let part_groups: Vec<rc3d_scene::FaceMaterialGroup> = if use_part_groups {
+                        spec.parts
+                            .iter()
+                            .map(|part| rc3d_scene::FaceMaterialGroup {
+                                start: part.index_start,
+                                count: part.index_count,
+                                material_index: part.material_slot,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let groups: &[rc3d_scene::FaceMaterialGroup] = if use_part_groups {
+                        &part_groups
+                    } else {
+                        &ifs.material_groups
+                    };
+                    let meshlet_data = if self.state.skinned_mesh().is_none() {
+                        decoded.meshlet_data.clone()
+                    } else {
+                        None
+                    };
+                    self.emit_indexed_face_set_draws(
+                        decoded.vertices.clone(),
+                        decoded.indices.clone(),
+                        edge_feature,
+                        edge_full,
+                        edge_silhouette,
+                        decoded.local_aabb.clone(),
+                        meshlet_data,
+                        groups,
+                        &ifs.materials,
+                        is_selected,
+                        node_type_label,
+                        decoded.fidelity,
+                    );
+                    if ifs.material_groups.is_empty() {
+                        if spec.parts.is_empty() {
+                            self.apply_node_sub_entity(graph, node, |tri| ifs.face_id(tri));
+                        } else {
+                            let parts = spec.parts.clone();
+                            self.apply_node_sub_entity(graph, node, move |tri| {
+                                rc3d_core::geometry_spec::GeometrySpec::face_id_for_parts(
+                                    &parts, tri,
+                                )
+                            });
+                        }
+                    }
+                    return ChildPolicy::Skip;
+                }
+                let points = self.coordinate_points(graph);
+                if points.is_empty() {
                     return ChildPolicy::Skip;
                 }
                 // Full-content hash: any data change invalidates the shape cache.
                 use std::hash::{Hash, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                coord.points.len().hash(&mut hasher);
-                for p in &coord.points {
+                points.len().hash(&mut hasher);
+                for p in points {
                     p.x.to_bits().hash(&mut hasher);
                     p.y.to_bits().hash(&mut hasher);
                     p.z.to_bits().hash(&mut hasher);
@@ -502,30 +583,64 @@ NodeData::IndexedFaceSet(ifs) => {
                 for &idx in &ifs.coord_index {
                     idx.hash(&mut hasher);
                 }
-                let tex_el = self.state.texture_coordinate2();
-                let tex_len = tex_el.coords.len() as u32;
+                let texcoords = self.texture_coords(graph);
+                let tex_len = texcoords.len() as u32;
                 tex_len.hash(&mut hasher);
-                for tc in &tex_el.coords {
+                for tc in texcoords {
                     tc[0].to_bits().hash(&mut hasher);
                     tc[1].to_bits().hash(&mut hasher);
                 }
-                let norm_el = self.state.normal();
-                let normal_len = if norm_el.vectors.len() == coord.points.len() && !norm_el.vectors.is_empty() {
-                    norm_el.vectors.len() as u32
+                let normals = self.normal_vectors(graph);
+                let normal_len = if normals.len() == points.len() && !normals.is_empty() {
+                    normals.len() as u32
                 } else {
                     0u32
                 };
                 normal_len.hash(&mut hasher);
-                for nv in &norm_el.vectors {
+                for nv in normals {
                     nv.x.to_bits().hash(&mut hasher);
                     nv.y.to_bits().hash(&mut hasher);
                     nv.z.to_bits().hash(&mut hasher);
+                }
+                // Effective fidelity: provider-declared metadata, downgraded to the
+                // mesh policy only when the declared data is actually absent.
+                let mut fidelity = ifs
+                    .fidelity
+                    .unwrap_or_else(|| GeometryFidelity::imported_mesh(normal_len > 0));
+                if fidelity.preserves_normals() && normal_len == 0 {
+                    fidelity = fidelity.with_normals(NormalSource::CreaseSplit);
+                }
+                if matches!(
+                    fidelity.edges,
+                    EdgeSource::TopologicalTrim | EdgeSource::TopologicalCrease
+                ) && ifs.feature_edges.is_empty()
+                {
+                    fidelity = fidelity.with_edges(EdgeSource::MeshCrease);
+                }
+                fidelity.hash(&mut hasher);
+                ifs.feature_edges.len().hash(&mut hasher);
+                for p in &ifs.feature_edges {
+                    p[0].to_bits().hash(&mut hasher);
+                    p[1].to_bits().hash(&mut hasher);
+                    p[2].to_bits().hash(&mut hasher);
+                }
+                ifs.wire_edges.len().hash(&mut hasher);
+                for p in &ifs.wire_edges {
+                    p[0].to_bits().hash(&mut hasher);
+                    p[1].to_bits().hash(&mut hasher);
+                    p[2].to_bits().hash(&mut hasher);
+                }
+                ifs.nodal_colors.len().hash(&mut hasher);
+                for color in &ifs.nodal_colors {
+                    for c in color {
+                        c.to_bits().hash(&mut hasher);
+                    }
                 }
                 let content_hash = hasher.finish();
 
                 let key = ShapeKey::IndexedFaceSet {
                     node: node.data().as_ffi(),
-                    coord_len: coord.points.len() as u32,
+                    coord_len: points.len() as u32,
                     coord_index_len: ifs.coord_index.len() as u32,
                     content_hash,
                     tex_len,
@@ -536,25 +651,26 @@ NodeData::IndexedFaceSet(ifs) => {
                     Entry::Vacant(vacant) => {
                         let mut mesh = {
                             let use_tex =
-                                !tex_el.coords.is_empty() && tex_el.coords.len() == coord.points.len();
+                                !texcoords.is_empty() && texcoords.len() == points.len();
                             if use_tex {
                                 rc3d_mesh::TriangleMesh::from_indexed_face_set_tex(
-                                    &coord.points,
-                                    &tex_el.coords,
+                                    points,
+                                    texcoords,
                                     &ifs.coord_index,
                                 )
                             } else {
                                 rc3d_mesh::TriangleMesh::from_indexed_face_set(
-                                    &coord.points,
+                                    points,
                                     &ifs.coord_index,
                                 )
                             }
                         };
-                        if norm_el.vectors.len() == mesh.positions.len()
-                            && !norm_el.vectors.is_empty()
-                        {
+                        let has_custom_normals = normals.len() == mesh.positions.len()
+                            && !normals.is_empty();
+                        if has_custom_normals {
                             let computed_backup = mesh.normals.clone();
-                            mesh.normals.clone_from(&norm_el.vectors);
+                            mesh.normals.clear();
+                            mesh.normals.extend_from_slice(normals);
                             for (i, n) in mesh.normals.iter_mut().enumerate() {
                                 let len = n.length();
                                 if len > 1e-20 {
@@ -571,22 +687,7 @@ NodeData::IndexedFaceSet(ifs) => {
                         if mesh.positions.is_empty() {
                             None
                         } else {
-                            let (phong_verts, indices) = mesh.phong_buffers();
-                            let edge_feature = mesh.edge_line_positions_feature(
-                                feature_crease_angle(),
-                            );
-                            let edge_full = mesh.edge_line_positions();
-                            let local_aabb = mesh.bounding_box();
-                            let vertices: Vec<Vertex> = phong_verts
-                                .iter()
-                                .map(|v| Vertex {
-                                    position: [v[0], v[1], v[2]],
-                                    normal: [v[3], v[4], v[5]],
-                                    texcoord: [v[6], v[7]],
-                                    tangent: [v[8], v[9], v[10], v[11]],
-                                })
-                                .collect();
-                            let tri_count = indices.len() / 3;
+                            let tri_count = mesh.tri_indices.len() / 3;
                             let meshlet_data = if tri_count > MESHLET_TRIANGLE_THRESHOLD
                                 && self.state.skinned_mesh().is_none()
                             {
@@ -607,33 +708,63 @@ NodeData::IndexedFaceSet(ifs) => {
                             } else {
                                 None
                             };
-                            Some(vacant.insert((
-                                Arc::new(vertices),
-                                Arc::new(indices),
-                                Arc::new(edge_feature),
-                                Arc::new(edge_full),
-                                local_aabb,
-                                meshlet_data,
-                            )).clone())
+                            let mut options = rc3d_mesh::fidelity::MeshSpecOptions {
+                                feature_crease_angle_deg: feature_crease_angle(),
+                                ..Default::default()
+                            };
+                            if !ifs.feature_edges.is_empty() || !ifs.wire_edges.is_empty() {
+                                let feature = if ifs.feature_edges.is_empty() {
+                                    ifs.wire_edges.clone()
+                                } else {
+                                    ifs.feature_edges.clone()
+                                };
+                                let wire = if ifs.wire_edges.is_empty() {
+                                    ifs.feature_edges.clone()
+                                } else {
+                                    ifs.wire_edges.clone()
+                                };
+                                options.feature_edges = Some(feature);
+                                options.wire_edges = Some(wire);
+                            }
+                            let mut spec = rc3d_mesh::fidelity::mesh_to_geometry_spec(
+                                &mesh, fidelity, &options,
+                            );
+                            apply_ifs_nodal_colors(&mut spec, points, &ifs.nodal_colors);
+                            let geometry = crate::spec_adapter::decode_geometry_spec(&spec);
+                            Some(
+                                vacant
+                                    .insert(CachedShapeData {
+                                        vertices: geometry.vertices,
+                                        indices: geometry.indices,
+                                        edge_feature: geometry.edge_feature,
+                                        edge_full: geometry.edge_full,
+                                        edge_silhouette: geometry.edge_silhouette,
+                                        local_aabb: geometry.local_aabb,
+                                        meshlet_data,
+                                        fidelity: geometry.fidelity,
+                                    })
+                                    .clone(),
+                            )
                         }
                     }
                 };
-                if let Some((vertices, indices, edge_feature, edge_full, local_aabb, meshlet_data)) =
-                    cached
-                {
-                    let edge_feature = clamp_edge_positions(edge_feature.clone());
-                    let edge_full = clamp_edge_positions(edge_full.clone());
+                if let Some(cached) = cached {
+                    let edge_feature = clamp_edge_positions(cached.edge_feature.clone());
+                    let edge_full = clamp_edge_positions(cached.edge_full.clone());
+                    let edge_silhouette = clamp_edge_positions(cached.edge_silhouette.clone());
                     self.emit_indexed_face_set_draws(
-                        vertices,
-                        indices,
+                        cached.vertices,
+                        cached.indices,
                         edge_feature,
                         edge_full,
-                        local_aabb,
-                        meshlet_data,
+                        edge_silhouette,
+                        cached.local_aabb,
+                        cached.meshlet_data,
                         &ifs.material_groups,
                         &ifs.materials,
                         is_selected,
                         node_type_label,
+                        cached.fidelity,
                     );
                     if ifs.material_groups.is_empty() {
                         self.apply_node_sub_entity(graph, node, |tri| ifs.face_id(tri));
@@ -659,4 +790,33 @@ NodeData::IndexedFaceSet(ifs) => {
             | NodeData::Font(_) => ChildPolicy::Recurse,
         }
     }
+}
+
+fn quantize_nodal_key(p: [f32; 3]) -> [u32; 3] {
+    [0, 1, 2].map(|i| (p[i] * 4096.0).round() as i32 as u32)
+}
+
+/// Propagate legacy `IndexedFaceSetNode.nodal_colors` (aligned with the
+/// `Coordinate3` point array) onto the decoded spec vertices by spatial match.
+fn apply_ifs_nodal_colors(
+    spec: &mut rc3d_core::geometry_spec::GeometrySpec,
+    points: &[rc3d_core::math::Vec3],
+    nodal_colors: &[[f32; 4]],
+) {
+    if nodal_colors.is_empty() || points.is_empty() || spec.vertices.is_empty() {
+        return;
+    }
+    let mut lookup: std::collections::HashMap<[u32; 3], [f32; 4]> =
+        std::collections::HashMap::with_capacity(points.len());
+    for (i, p) in points.iter().enumerate() {
+        let color = nodal_colors[i % nodal_colors.len()];
+        let key = quantize_nodal_key([p.x, p.y, p.z]);
+        lookup.entry(key).or_insert(color);
+    }
+    let mut colors = Vec::with_capacity(spec.vertices.len());
+    for v in &spec.vertices {
+        let key = quantize_nodal_key(v.position);
+        colors.push(lookup.get(&key).copied().unwrap_or([1.0; 4]));
+    }
+    spec.nodal_colors = colors;
 }

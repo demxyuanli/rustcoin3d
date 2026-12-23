@@ -16,6 +16,8 @@ pub enum StlError {
     InvalidAscii(String),
     #[error("UTF-8 error: {0}")]
     Utf8(#[from] std::str::Utf8Error),
+    #[error("Invalid geometry spec: {0}")]
+    InvalidSpec(String),
 }
 
 pub fn parse_stl_file(path: &Path) -> Result<SceneGraph, StlError> {
@@ -95,13 +97,37 @@ fn mesh_to_stl_triangles(vertices: &[Vec3], indices: &[i32]) -> Vec<StlTriangle>
 /// Write engine mesh as ASCII STL (indices layout: i0, i1, i2, -1 per triangle).
 pub fn write_ascii_stl(path: &Path, vertices: &[Vec3], indices: &[i32]) -> Result<(), StlError> {
     let tris = mesh_to_stl_triangles(vertices, indices);
+    write_ascii_stl_triangles(path, &tris)
+}
+
+fn stl_triangles_from_positions(tris: &[[[f32; 3]; 3]]) -> Vec<StlTriangle> {
+    let mut out = Vec::with_capacity(tris.len());
+    for tri in tris {
+        let v0 = Vec3::from_array(tri[0]);
+        let v1 = Vec3::from_array(tri[1]);
+        let v2 = Vec3::from_array(tri[2]);
+        let n = (v1 - v0).cross(v2 - v0);
+        let normal = if n.length_squared() > 1e-20 {
+            n.normalize()
+        } else {
+            Vec3::Z
+        };
+        out.push(StlTriangle {
+            normal: normal.to_array(),
+            vertices: *tri,
+        });
+    }
+    out
+}
+
+fn write_ascii_stl_triangles(path: &Path, tris: &[StlTriangle]) -> Result<(), StlError> {
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("mesh");
     let mut out = String::with_capacity(tris.len().saturating_mul(200) + 64);
     out.push_str(&format!("solid {name}\n"));
-    for tri in &tris {
+    for tri in tris {
         let [nx, ny, nz] = tri.normal;
         out.push_str(&format!("  facet normal {nx} {ny} {nz}\n"));
         out.push_str("    outer loop\n");
@@ -119,16 +145,14 @@ pub fn write_ascii_stl(path: &Path, vertices: &[Vec3], indices: &[i32]) -> Resul
     Ok(())
 }
 
-/// Write engine mesh as binary STL (OCC reference export workflow).
-pub fn write_binary_stl(path: &Path, vertices: &[Vec3], indices: &[i32]) -> Result<(), StlError> {
-    let tris = mesh_to_stl_triangles(vertices, indices);
+fn write_binary_stl_triangles(path: &Path, tris: &[StlTriangle]) -> Result<(), StlError> {
     let mut out = Vec::with_capacity(84 + tris.len() * 50);
     let mut header = [0u8; 80];
     let label = b"rc3d-io binary STL";
     header[..label.len()].copy_from_slice(label);
     out.extend_from_slice(&header);
     out.extend_from_slice(&(tris.len() as u32).to_le_bytes());
-    for tri in &tris {
+    for tri in tris {
         for f in tri.normal.iter().chain(tri.vertices[0].iter()).chain(tri.vertices[1].iter()).chain(tri.vertices[2].iter()) {
             out.extend_from_slice(&f.to_le_bytes());
         }
@@ -136,6 +160,34 @@ pub fn write_binary_stl(path: &Path, vertices: &[Vec3], indices: &[i32]) -> Resu
     }
     std::fs::write(path, out)?;
     Ok(())
+}
+
+/// Export a canonical [`GeometrySpec`] document as ASCII STL.
+pub fn write_ascii_stl_spec(
+    path: &Path,
+    spec: &rc3d_core::geometry_spec::GeometrySpec,
+) -> Result<(), StlError> {
+    let positions = crate::geometry_spec::geometry_spec_triangle_positions(spec)
+        .map_err(|e| StlError::InvalidSpec(e.to_string()))?;
+    let tris = stl_triangles_from_positions(&positions);
+    write_ascii_stl_triangles(path, &tris)
+}
+
+/// Export a canonical [`GeometrySpec`] document as binary STL.
+pub fn write_binary_stl_spec(
+    path: &Path,
+    spec: &rc3d_core::geometry_spec::GeometrySpec,
+) -> Result<(), StlError> {
+    let positions = crate::geometry_spec::geometry_spec_triangle_positions(spec)
+        .map_err(|e| StlError::InvalidSpec(e.to_string()))?;
+    let tris = stl_triangles_from_positions(&positions);
+    write_binary_stl_triangles(path, &tris)
+}
+
+/// Write engine mesh as binary STL (OCC reference export workflow).
+pub fn write_binary_stl(path: &Path, vertices: &[Vec3], indices: &[i32]) -> Result<(), StlError> {
+    let tris = mesh_to_stl_triangles(vertices, indices);
+    write_binary_stl_triangles(path, &tris)
 }
 
 /// Single STL triangle (binary/ASCII parse output).
@@ -295,7 +347,7 @@ fn triangles_to_scene(triangles: &[StlTriangle]) -> SceneGraph {
             shininess: 0.0,
             base_color: Vec3::new(0.94, 0.94, 0.94),
             metallic: 0.0,
-            roughness: 0.35,
+            roughness: 0.85,
             opacity: 1.0,
             ..Default::default()
         }),
@@ -303,8 +355,22 @@ fn triangles_to_scene(triangles: &[StlTriangle]) -> SceneGraph {
     const MAX_VERTICES_PER_CHUNK: usize = 2_000_000;
     let chunks = split_indexed_face_set_into_chunks(&points, &coord_index, MAX_VERTICES_PER_CHUNK);
     for (chunk_points, chunk_indices) in chunks {
+        let tri_indices = rc3d_mesh::tri_indices_from_coord_index(&chunk_indices);
+        let spec = crate::geometry_spec::geometry_spec_from_imported_mesh(
+            crate::geometry_spec::ImportedMeshSpecInput {
+                positions: &chunk_points,
+                normals: None,
+                texcoords: None,
+                indices: &tri_indices,
+                material_slots: None,
+            },
+        );
+        let mut ifs = IndexedFaceSetNode::from_coord_index(chunk_indices);
+        if !spec.vertices.is_empty() {
+            crate::geometry_spec::attach_geometry_spec_to_node(&mut ifs, spec);
+        }
         graph.add_child(root, NodeData::Coordinate3(Coordinate3Node::from_points(chunk_points)));
-        graph.add_child(root, NodeData::IndexedFaceSet(IndexedFaceSetNode::from_coord_index(chunk_indices)));
+        graph.add_child(root, NodeData::IndexedFaceSet(ifs));
     }
     graph
 }

@@ -123,12 +123,21 @@ impl super::Renderer {
         self.gpu.bg_settings.top_color = tile_clear;
         self.gpu.bg_settings.bot_color = tile_clear;
 
-        let tiles = std::mem::take(&mut self.gpu.overlay_tiles);
+        let mut tiles = std::mem::take(&mut self.gpu.overlay_tiles);
+        let cached_depth = tiles
+            .get_mut(tile_index)
+            .and_then(|tile| tile.depth.take());
         let stats = {
             let tile = &tiles[tile_index];
             let vw = tile.width.max(1);
             let vh = tile.height.max(1);
-            self.create_depth_texture_at(vw, vh);
+            let depth_reusable = cached_depth
+                .as_ref()
+                .is_some_and(|(tex, _, _)| tex.width() == vw && tex.height() == vh);
+            self.gpu.depth_texture = if depth_reusable { cached_depth } else { None };
+            if self.gpu.depth_texture.is_none() {
+                self.create_depth_texture_at(vw, vh);
+            }
             self.render_draw_calls_core(
                 draw_calls,
                 scene,

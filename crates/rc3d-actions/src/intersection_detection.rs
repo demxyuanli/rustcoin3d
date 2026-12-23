@@ -37,8 +37,8 @@ pub struct IntersectionDetectionAction {
     pub results: Vec<IntersectionResult>,
     /// Current model matrix during traversal.
     model_stack: Vec<Mat4>,
-    /// Current coordinate set during traversal.
-    current_coords: Vec<Vec3>,
+    /// Active Coordinate3 node during traversal (resolved lazily from the graph).
+    current_coord_node: Option<NodeId>,
 }
 
 impl IntersectionDetectionAction {
@@ -47,12 +47,22 @@ impl IntersectionDetectionAction {
             shapes: Vec::new(),
             results: Vec::new(),
             model_stack: vec![Mat4::IDENTITY],
-            current_coords: Vec::new(),
+            current_coord_node: None,
         }
     }
 
     fn model(&self) -> Mat4 {
         *self.model_stack.last().unwrap_or(&Mat4::IDENTITY)
+    }
+
+    fn current_coordinates<'a>(&self, graph: &'a SceneGraph) -> &'a [Vec3] {
+        let Some(id) = self.current_coord_node else {
+            return &[];
+        };
+        match graph.get(id).map(|entry| &entry.data) {
+            Some(NodeData::Coordinate3(coord)) => coord.point.as_slice(),
+            _ => &[],
+        }
     }
 
     /// Run the intersection test on the entire scene graph.
@@ -124,13 +134,13 @@ impl SceneVisitor for IntersectionDetectionAction {
 
     fn visit_node(
         &mut self,
-        _graph: &SceneGraph,
+        graph: &SceneGraph,
         node: NodeId,
         entry: &NodeEntry,
     ) -> ChildPolicy {
         match &entry.data {
-            NodeData::Coordinate3(c) => {
-                self.current_coords = c.point.clone();
+            NodeData::Coordinate3(_) => {
+                self.current_coord_node = Some(node);
                 ChildPolicy::Recurse
             }
             NodeData::Cube(cube) => {
@@ -238,31 +248,47 @@ impl SceneVisitor for IntersectionDetectionAction {
                 ChildPolicy::Recurse
             }
             NodeData::Triangle(_) => {
-                if self.current_coords.len() >= 3 {
-                    let min = self.current_coords[0];
-                    let max = self.current_coords[0];
+                let coords = self.current_coordinates(graph);
+                if coords.len() >= 3 {
+                    let min = coords[0];
+                    let max = coords[0];
                     let mut aabb = Aabb { min, max };
-                    for p in &self.current_coords[1..] {
+                    for p in &coords[1..] {
                         aabb.min = aabb.min.min(*p);
                         aabb.max = aabb.max.max(*p);
                     }
-                    let idx: Vec<u32> = (0..self.current_coords.len() as u32).collect();
+                    let idx: Vec<u32> = (0..coords.len() as u32).collect();
                     self.shapes.push(ShapeData {
                         node,
                         world_transform: self.model(),
                         local_aabb: aabb,
-                        vertices: self.current_coords.clone(),
+                        vertices: coords.to_vec(),
                         indices: idx,
                     });
                 }
                 ChildPolicy::Skip
             }
             NodeData::IndexedFaceSet(ifs) => {
-                if !self.current_coords.is_empty() {
-                    let min = self.current_coords[0];
-                    let max = self.current_coords[0];
+                if let Some(spec) = &ifs.geometry_spec {
+                    if let Ok(resolved) = rc3d_scene::resolve_face_set_from_spec(spec) {
+                        if resolved.positions.len() >= 3 && resolved.indices.len() >= 3 {
+                            self.shapes.push(ShapeData {
+                                node,
+                                world_transform: self.model(),
+                                local_aabb: resolved.aabb,
+                                vertices: resolved.positions,
+                                indices: resolved.indices,
+                            });
+                        }
+                    }
+                    return ChildPolicy::Skip;
+                }
+                let coords = self.current_coordinates(graph);
+                if !coords.is_empty() {
+                    let min = coords[0];
+                    let max = coords[0];
                     let mut aabb = Aabb { min, max };
-                    for p in &self.current_coords[1..] {
+                    for p in &coords[1..] {
                         aabb.min = aabb.min.min(*p);
                         aabb.max = aabb.max.max(*p);
                     }
@@ -300,7 +326,7 @@ impl SceneVisitor for IntersectionDetectionAction {
                         node,
                         world_transform: self.model(),
                         local_aabb: aabb,
-                        vertices: self.current_coords.clone(),
+                        vertices: coords.to_vec(),
                         indices,
                     });
                 }

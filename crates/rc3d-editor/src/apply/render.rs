@@ -96,6 +96,31 @@ pub(super) fn apply(
                 r.set_grid_enabled(enabled);
             }
         }
+        EditorCommand::SetGridSettings(settings) => {
+            if let Some(r) = engine.renderer.as_mut() {
+                r.set_grid_settings(settings);
+            }
+        }
+        EditorCommand::SetShowOriginTrihedron(enabled) => {
+            if let Some(r) = engine.renderer.as_mut() {
+                r.set_show_origin_trihedron(enabled);
+            }
+        }
+        EditorCommand::SetOriginTrihedronSize(size) => {
+            if let Some(r) = engine.renderer.as_mut() {
+                r.set_origin_trihedron_size(size);
+            }
+        }
+        EditorCommand::SetShowMeshNodes(enabled) => {
+            if let Some(r) = engine.renderer.as_mut() {
+                r.set_show_mesh_nodes(enabled);
+            }
+        }
+        EditorCommand::SetCadPlasterShading(enabled) => {
+            if let Some(r) = engine.renderer.as_mut() {
+                r.set_cad_plaster_shading(enabled);
+            }
+        }
         EditorCommand::SetHudEnabled(enabled) => {
             if let Some(r) = engine.renderer.as_mut() {
                 r.set_hud_enabled(enabled);
@@ -131,6 +156,16 @@ pub(super) fn apply(
                 r.set_outline_color(c);
             }
         }
+        EditorCommand::SetSelectionFillOpacity(opacity) => {
+            if let Some(r) = engine.renderer.as_mut() {
+                r.set_selection_fill_opacity(opacity);
+            }
+        }
+        EditorCommand::SetSelectionFillColor(c) => {
+            if let Some(r) = engine.renderer.as_mut() {
+                r.set_selection_fill_color(c);
+            }
+        }
         EditorCommand::SetCadDisplayTier(tier) => {
             if let Some(r) = engine.renderer.as_mut() {
                 r.set_display_tier(tier);
@@ -155,6 +190,7 @@ pub(super) fn apply(
                     "cluster_lights" => r.set_cluster_lights(enabled),
                     "omni_shadows" => r.set_omni_shadows(enabled),
                     "ldr_fxaa" => r.set_ldr_fxaa(enabled),
+                    "ldr_smaa" => r.set_ldr_smaa(enabled),
                     "screen_space_edges" => r.set_screen_space_edges(enabled),
                     "screen_space_selection_outline" => {
                         r.set_screen_space_selection_outline(enabled)

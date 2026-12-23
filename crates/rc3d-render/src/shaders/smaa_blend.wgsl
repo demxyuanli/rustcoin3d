@@ -1,6 +1,6 @@
 // SMAA (Subpixel Morphological Anti-Aliasing) — Blend Pass
-// Applies the edge pattern from the edge-detection pass as a 4-tap
-// morphological filter, blending the center pixel with weighted neighbors.
+// Reconstructs subpixel coverage on detected edges: neighbors are blended
+// along the dominant edge direction only, weighted by local luma contrast.
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -21,27 +21,47 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VsOut {
     return out;
 }
 
+fn rgb2luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let texel = 1.0 / vec2<f32>(textureDimensions(t_input));
     let center = textureSample(t_input, s_input, in.uv);
     let edge = textureSampleLevel(t_edges, s_input, in.uv, 0.0).r;
 
-    if (edge < 0.5) {
-        return center;
-    }
-
-    // 4-neighbor blend with distance-weighted contribution
     let top = textureSample(t_input, s_input, in.uv + vec2<f32>(0.0, -texel.y));
     let bottom = textureSample(t_input, s_input, in.uv + vec2<f32>(0.0, texel.y));
     let left = textureSample(t_input, s_input, in.uv + vec2<f32>(-texel.x, 0.0));
     let right = textureSample(t_input, s_input, in.uv + vec2<f32>(texel.x, 0.0));
 
-    // Weighted blur: blend only along detected edges
-    let h_weight = 0.25;
-    let v_weight = 0.25;
-    let blend_h = mix(center, (left + right) * 0.5, h_weight);
-    let blend_v = mix(center, (top + bottom) * 0.5, v_weight);
+    let lc = rgb2luma(center.rgb);
+    let lt = rgb2luma(top.rgb);
+    let lb = rgb2luma(bottom.rgb);
+    let ll = rgb2luma(left.rgb);
+    let lr = rgb2luma(right.rgb);
 
-    return (blend_h + blend_v) * 0.5;
+    // Gradient strength across the horizontal and vertical axes.
+    let gx = abs(lr - ll);
+    let gy = abs(lb - lt);
+
+    // A strong horizontal change means a vertical edge: filter across it
+    // (left/right) and suppress filtering along it (top/bottom), and vice versa.
+    let sx = smoothstep(0.02, 0.16, gx);
+    let sy = smoothstep(0.02, 0.16, gy);
+    let wx = sx * (1.0 - 0.5 * sy);
+    let wy = sy * (1.0 - 0.5 * sx);
+    let wsum = wx + wy;
+    let horizontal = select(0.0, wx / max(wsum, 1.0e-4), wsum > 1.0e-4);
+    let vertical = select(0.0, wy / max(wsum, 1.0e-4), wsum > 1.0e-4);
+
+    let blend_h = (left.rgb + right.rgb) * 0.5;
+    let blend_v = (top.rgb + bottom.rgb) * 0.5;
+    // Conservative blur strength keeps edges crisp while removing stair-steps.
+    let strength = 0.5 * step(0.5, edge);
+    let filtered = (blend_h * horizontal + blend_v * vertical) * strength;
+    let kept = center.rgb * (1.0 - strength * (horizontal + vertical));
+    let rgb = kept + filtered;
+    return vec4<f32>(rgb, center.a);
 }

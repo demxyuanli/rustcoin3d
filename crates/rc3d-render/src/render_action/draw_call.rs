@@ -73,6 +73,8 @@ pub struct DrawCall {
     pub overlay_color: Option<[f32; 4]>,
     pub mesh_hash: Option<u64>,
     pub meshlet_data: Option<Arc<rc3d_mesh::MeshletData>>,
+    /// Provenance of the geometry (exact surface vs discrete mesh, normal/edge source).
+    pub fidelity: rc3d_mesh::GeometryFidelity,
     pub projection_orthographic: bool,
     /// Align with camera projection (e.g. `PerspectiveCameraNode::reverse_depth` in `rc3d-scene`) and
     /// renderer depth ops; inferred via `rc3d_core::depth_reversed_z_from_projection`.
@@ -194,6 +196,7 @@ impl Default for DrawCall {
             overlay_color: None,
             mesh_hash: None,
             meshlet_data: None,
+            fidelity: rc3d_mesh::GeometryFidelity::default(),
             projection_orthographic: false,
             depth_reversed_z: false,
             is_overlay: false,

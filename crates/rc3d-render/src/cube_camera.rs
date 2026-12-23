@@ -411,7 +411,8 @@ fn face_view_proj(eye: Vec3, face: usize, z_near: f32, z_far: f32) -> Mat4 {
     proj * view
 }
 
-struct ProbeDesc {
+#[derive(Clone)]
+pub(crate) struct ProbeDesc {
     world_pos: Vec3,
     node: CubeCameraNode,
 }
@@ -447,7 +448,15 @@ fn walk_probes(graph: &SceneGraph, node: rc3d_core::NodeId, model: Mat4, out: &m
 
 pub fn update_cube_cameras(renderer: &mut Renderer, scene: &SceneGraph, draws: &[DrawCall]) {
     let probes = collect_probes(scene);
-    let Some(probe) = probes.into_iter().next() else {
+    update_cube_cameras_from_probes(renderer, &probes, draws);
+}
+
+fn update_cube_cameras_from_probes(
+    renderer: &mut Renderer,
+    probes: &[ProbeDesc],
+    draws: &[DrawCall],
+) {
+    let Some(probe) = probes.first() else {
         return;
     };
     if !probe.node.enabled {
@@ -736,5 +745,23 @@ fn bind_probe_as_ibl(renderer: &mut Renderer) {
 impl Renderer {
     pub fn update_cube_cameras(&mut self, scene: &SceneGraph, draws: &[DrawCall]) {
         update_cube_cameras(self, scene, draws);
+    }
+
+    /// Cached probe lookup keyed by scene identity + graph state revision. Static
+    /// frames skip the full scene walk while still honoring periodic recapture.
+    pub fn update_cube_cameras_for_revision(
+        &mut self,
+        scene: &SceneGraph,
+        draws: &[DrawCall],
+        scene_rev: u64,
+    ) {
+        let key = (scene as *const SceneGraph as usize, scene_rev);
+        if self.cube_camera_probe_key != key {
+            self.cube_camera_probe_key = key;
+            self.cube_camera_probes = collect_probes(scene);
+        }
+        let probes = std::mem::take(&mut self.cube_camera_probes);
+        update_cube_cameras_from_probes(self, &probes, draws);
+        self.cube_camera_probes = probes;
     }
 }

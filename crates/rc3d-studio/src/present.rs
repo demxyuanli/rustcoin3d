@@ -59,6 +59,23 @@ fn load_pending_scene(engine: &mut Engine, state: &mut HostState) {
     if let Some(graph) = state.pending_graph.take() {
         engine.load_scene(graph);
     }
+    if let Some(path) = state.pending_import.take() {
+        match engine.import(&path) {
+            Ok(_) => {
+                engine.world.collector.invalidate_mesh_cache();
+                let aabb =
+                    rc3d_scene::GetBoundingBoxAction::compute_scene_aabb(&engine.world.graph);
+                if let Some(b) = aabb {
+                    engine
+                        .controller
+                        .fit_bounds(&b, std::f32::consts::FRAC_PI_4);
+                }
+                state.session.document_path = Some(path);
+                state.session.dirty = false;
+            }
+            Err(e) => log::warn!("open model failed: {e}"),
+        }
+    }
 }
 
 /// Minimum time the splash stays up: long enough to be perceived, short

@@ -48,7 +48,7 @@ fn noop_param(_: &mut Engine, _: &str, _: f32) {}
 fn noop_step(_: &mut Engine, _: &mut EditorInteractionState, _: usize) {}
 
 fn shaded(engine: &mut Engine) {
-    engine.set_display_mode(DisplayMode::Shaded);
+    engine.set_display_mode(DisplayMode::ShadedWithEdges);
 }
 
 fn apply_pbr_ball(engine: &mut Engine, id: &str, value: f32) {

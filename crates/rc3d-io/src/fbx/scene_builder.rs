@@ -103,10 +103,29 @@ pub fn build_scene(data: &FbxData) -> Result<SceneGraph, super::FbxError> {
                 );
             }
             if !geo.indices.is_empty() {
-                graph.add_child(
-                    sep,
-                    NodeData::IndexedFaceSet(IndexedFaceSetNode::from_coord_index(geo.indices.clone())),
+                let tri_indices = rc3d_mesh::tri_indices_from_coord_index(&geo.indices);
+                let spec = crate::geometry_spec::geometry_spec_from_imported_mesh(
+                    crate::geometry_spec::ImportedMeshSpecInput {
+                        positions: &geo.positions,
+                        normals: if geo.normals.is_empty() {
+                            None
+                        } else {
+                            Some(&geo.normals)
+                        },
+                        texcoords: if geo.uvs.is_empty() {
+                            None
+                        } else {
+                            Some(&geo.uvs)
+                        },
+                        indices: &tri_indices,
+                        material_slots: None,
+                    },
                 );
+                let mut ifs = IndexedFaceSetNode::from_coord_index(geo.indices.clone());
+                if !spec.vertices.is_empty() {
+                    crate::geometry_spec::attach_geometry_spec_to_node(&mut ifs, spec);
+                }
+                graph.add_child(sep, NodeData::IndexedFaceSet(ifs));
             }
         }
     }

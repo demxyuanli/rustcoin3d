@@ -36,6 +36,7 @@ pub(in crate::ui) fn view_render_features_menu(
     feat("feat.cluster", f.cluster_lights, "cluster_lights");
     feat("feat.omni", f.omni_shadows, "omni_shadows");
     feat("feat.fxaa", f.ldr_fxaa, "ldr_fxaa");
+    feat("feat.smaa", f.ldr_smaa, "ldr_smaa");
     feat("feat.gpu_cull", f.gpu_cull, "gpu_cull");
     feat("feat.parallel", f.parallel_traversal, "parallel_traversal");
 }

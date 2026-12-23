@@ -3,7 +3,10 @@
 //! Converts `Scene` → `SceneGraph`, stores `RenderConfig` / `EffectGraph`,
 //! and provides file import conveniences.
 
+use rc3d_core::fidelity::FidelityPolicy;
+use rc3d_core::geometry_spec::{GeometrySpec, GeometrySpecRequest};
 use rc3d_core::math::{Mat4, Vec3};
+use rc3d_nurbs::NurbsGeometrySpecBuilder;
 use rc3d_scene::SceneGraph;
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -17,7 +20,7 @@ use rc3d_scene::SceneGraph;
 /// with screen-space criteria. This avoids the per-frame CPU + GPU churn of dynamic
 /// subdivision during continuous camera movement.
 pub struct DynamicSurface {
-    surface: rc3d_nurbs::NurbsRenderSurface,
+    builder: NurbsGeometrySpecBuilder,
     coord_node: rc3d_core::NodeId,
     normal_node: rc3d_core::NodeId,
     ifs_node: rc3d_core::NodeId,
@@ -26,12 +29,33 @@ pub struct DynamicSurface {
     still_frames: u32,
     settle_frames: u32,
     move_threshold: f32,
-    max_px: f32,
-    silhouette_px: f32,
-    terminator_px: f32,
-    angle_tol: f32,
-    max_depth: usize,
+    policy: FidelityPolicy,
 }
+
+fn geometry_points(geometry: &GeometrySpec) -> (Vec<Vec3>, Vec<Vec3>) {
+    let positions = geometry
+        .vertices
+        .iter()
+        .map(|v| Vec3::from_array(v.position))
+        .collect();
+    let normals = geometry
+        .vertices
+        .iter()
+        .map(|v| Vec3::from_array(v.normal))
+        .collect();
+    (positions, normals)
+}
+
+fn apply_geometry_spec(
+    ifs: &mut rc3d_scene::node_data::IndexedFaceSetNode,
+    spec: &GeometrySpec,
+) {
+    ifs.fidelity = Some(spec.fidelity);
+    ifs.feature_edges = spec.feature_edges();
+    ifs.wire_edges = spec.wire_edges();
+    ifs.geometry_spec = Some(spec.clone());
+}
+
 
 impl DynamicSurface {
     /// Create a new dynamic surface and add its scene-graph nodes under `parent`.
@@ -57,28 +81,42 @@ impl DynamicSurface {
     ) -> Self {
         use rc3d_scene::node_data::*;
 
-        let quality = rc3d_nurbs::TessQuality { max_px, silhouette_px, terminator_px, angle_tol, max_depth };
-        let ts = surface.tessellate_screen_space(
-            mvp, viewport, camera_pos, light_dir, &quality,
-        );
+        let policy = FidelityPolicy {
+            max_px,
+            silhouette_px,
+            terminator_px,
+            angle_tol,
+            max_depth,
+            ..Default::default()
+        };
+        let builder = NurbsGeometrySpecBuilder::new(surface);
+        let request = GeometrySpecRequest {
+            mvp: *mvp,
+            viewport,
+            camera_pos,
+            light_dir,
+            policy,
+            quality_scale: 1.0,
+        };
+        let spec = builder.build_spec(&request);
+        let (positions, normals) = geometry_points(&spec);
+        let coord_index = triangle_indices_to_coord_index(&spec.indices);
+        let mut ifs_node = IndexedFaceSetNode::from_coord_index(coord_index);
+        apply_geometry_spec(&mut ifs_node, &spec);
 
         let sep = graph.add_child(parent, NodeData::Separator(SeparatorNode));
         let coord = graph.add_child(
             sep,
-            NodeData::Coordinate3(Coordinate3Node::from_points(ts.positions)),
+            NodeData::Coordinate3(Coordinate3Node::from_points(positions)),
         );
         let normal = graph.add_child(
             sep,
-            NodeData::Normal(NormalNode::from_vectors(ts.normals)),
+            NodeData::Normal(NormalNode::from_vectors(normals)),
         );
-        let coord_index = triangle_indices_to_coord_index(&ts.indices);
-        let ifs = graph.add_child(
-            sep,
-            NodeData::IndexedFaceSet(IndexedFaceSetNode::from_coord_index(coord_index)),
-        );
+        let ifs = graph.add_child(sep, NodeData::IndexedFaceSet(ifs_node));
 
         Self {
-            surface,
+            builder,
             coord_node: coord,
             normal_node: normal,
             ifs_node: ifs,
@@ -87,11 +125,7 @@ impl DynamicSurface {
             still_frames: 0,
             settle_frames,
             move_threshold,
-            max_px,
-            silhouette_px,
-            terminator_px,
-            angle_tol,
-            max_depth,
+            policy,
         }
     }
 
@@ -126,21 +160,21 @@ impl DynamicSurface {
         }
         self.last_tess_eye = camera_pos;
 
-        let quality = rc3d_nurbs::TessQuality {
-            max_px: self.max_px,
-            silhouette_px: self.silhouette_px,
-            terminator_px: self.terminator_px,
-            angle_tol: self.angle_tol,
-            max_depth: self.max_depth,
+        let request = GeometrySpecRequest {
+            mvp: *mvp,
+            viewport,
+            camera_pos,
+            light_dir: self.light_dir,
+            policy: self.policy,
+            quality_scale: 1.0,
         };
-        let ts = self.surface.tessellate_screen_space(
-            mvp, viewport, camera_pos, self.light_dir, &quality,
-        );
+        let spec = self.builder.build_spec(&request);
+        let (positions, normals) = geometry_points(&spec);
 
         // Update Coordinate3 in-place
         if let Some(entry) = graph.get_mut(self.coord_node) {
             if let rc3d_scene::node_data::NodeData::Coordinate3(coord) = &mut entry.data {
-                coord.point = ts.positions;
+                coord.point = positions;
                 entry.dirty_flags |= rc3d_scene::node_entry::dirty_flags::GEOMETRY;
             }
         }
@@ -148,15 +182,16 @@ impl DynamicSurface {
         // Update Normal in-place
         if let Some(entry) = graph.get_mut(self.normal_node) {
             if let rc3d_scene::node_data::NodeData::Normal(normal) = &mut entry.data {
-                normal.vector = ts.normals;
+                normal.vector = normals;
                 entry.dirty_flags |= rc3d_scene::node_entry::dirty_flags::GEOMETRY;
             }
         }
 
-        // Update IndexedFaceSet index array
+        // Update IndexedFaceSet indices, provenance and exact topological edges
         if let Some(entry) = graph.get_mut(self.ifs_node) {
             if let rc3d_scene::node_data::NodeData::IndexedFaceSet(ifs) = &mut entry.data {
-                ifs.coord_index = triangle_indices_to_coord_index(&ts.indices);
+                ifs.coord_index = triangle_indices_to_coord_index(&spec.indices);
+                apply_geometry_spec(ifs, &spec);
                 entry.dirty_flags |= rc3d_scene::node_entry::dirty_flags::GEOMETRY;
             }
         }

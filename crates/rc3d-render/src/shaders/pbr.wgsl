@@ -81,6 +81,7 @@ struct VertexInput {
     @location(1) normal: vec3<f32>,
     @location(2) texcoord: vec2<f32>,
     @location(3) tangent: vec4<f32>,
+    @location(4) color: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -90,7 +91,20 @@ struct VertexOutput {
     @location(2) uv: vec2<f32>,
     @location(3) view_pos: vec4<f32>,
     @location(4) world_tangent: vec4<f32>,
+    @location(5) color: vec4<f32>,
 };
+
+// Transform a normal by the inverse-transpose of the upper 3x3 of `m`
+// (adjugate / determinant), correct under non-uniform scale and shear.
+fn transform_normal_inv_transpose(m: mat4x4<f32>, n: vec3<f32>) -> vec3<f32> {
+    let c0 = m[0].xyz;
+    let c1 = m[1].xyz;
+    let c2 = m[2].xyz;
+    let det = dot(c0, cross(c1, c2));
+    let adj_n = cross(c1, c2) * n.x + cross(c2, c0) * n.y + cross(c0, c1) * n.z;
+    let sign = select(1.0, -1.0, det < 0.0);
+    return normalize(adj_n * sign);
+}
 
 @vertex
 fn vs_main(in: VertexInput, @builtin(vertex_index) vertex_idx: u32, @builtin(instance_index) instance_idx: u32) -> VertexOutput {
@@ -119,9 +133,10 @@ fn vs_main(in: VertexInput, @builtin(vertex_index) vertex_idx: u32, @builtin(ins
     let world_pos4 = inst.model * vec4<f32>(pos, 1.0);
     out.clip_position = inst.mvp * vec4<f32>(pos, 1.0);
     out.world_pos = world_pos4.xyz;
-    let world_normal = normalize((inst.model * vec4<f32>(nrm, 0.0)).xyz);
+    let world_normal = transform_normal_inv_transpose(inst.model, nrm);
     out.world_normal = world_normal;
     out.uv = in.texcoord;
+    out.color = in.color;
     var tangent_w = in.tangent.w;
     // Flip tangent-space handedness when geometry normal faces away from camera
     // so that the TBN basis and normal mapping stay consistent for back-facing surfaces.
@@ -155,22 +170,33 @@ fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
     return geometry_schlick_ggx(n_dot_v, roughness) * geometry_schlick_ggx(n_dot_l, roughness);
 }
 
+/// Project `tangent` onto the plane orthogonal to unit `n`. When the raw
+/// tangent is parallel to `n` (or zero), the projection is zero and
+/// `normalize` would produce NaN, so fall back to a stable orthogonal axis.
+fn orthogonal_tangent(n: vec3<f32>, tangent: vec3<f32>) -> vec3<f32> {
+    let projected = tangent - n * dot(tangent, n);
+    let len2 = dot(projected, projected);
+    if (len2 > 1e-8) {
+        return projected * inverseSqrt(len2);
+    }
+    let axis = select(
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        abs(n.x) > abs(n.y) && abs(n.x) > abs(n.z),
+    );
+    return normalize(cross(axis, n));
+}
+
 struct AnisoFrame {
     t: vec3<f32>,
     b: vec3<f32>,
 }
 
 fn anisotropy_frame(n: vec3<f32>, world_tangent: vec4<f32>, rotation: f32) -> AnisoFrame {
-    var t: vec3<f32>;
-    let t_len2 = dot(world_tangent.xyz, world_tangent.xyz);
-    if (t_len2 > 1e-8) {
-        t = normalize(world_tangent.xyz - n * dot(world_tangent.xyz, n));
-    } else {
-        let axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.z) > 0.999);
-        t = normalize(cross(axis, n));
-    }
+    let has_tangent = dot(world_tangent.xyz, world_tangent.xyz) > 1e-8;
+    var t = orthogonal_tangent(n, world_tangent.xyz);
     var b = cross(n, t);
-    if (t_len2 > 1e-8 && abs(world_tangent.w) > 0.001) {
+    if (has_tangent && abs(world_tangent.w) > 0.001) {
         b = b * world_tangent.w;
     }
     b = normalize(b);
@@ -371,16 +397,13 @@ fn pbr_shade(in: VertexOutput) -> vec4<f32> {
     let N = select(-N_raw, N_raw, front_facing);
     var n = N;
 #ifdef HAS_NORMAL_MAP
-    let t_len2 = dot(in.world_tangent.xyz, in.world_tangent.xyz);
-    if (t_len2 > 1e-8) {
-        let T = normalize(in.world_tangent.xyz - dot(in.world_tangent.xyz, N) * N);
-        let B = cross(N, T) * in.world_tangent.w;
-        let TBN = mat3x3<f32>(T, B, N);
-        // Sample normal map and decode from [0,1] to [-1,1]
-        let tangent_normal_tex = textureSample(t_normal, s_mat, in.uv).rgb;
-        let tangent_normal = normalize(tangent_normal_tex * 2.0 - 1.0);
-        n = normalize(TBN * tangent_normal);
-    }
+    let T = orthogonal_tangent(N, in.world_tangent.xyz);
+    let B = cross(N, T) * in.world_tangent.w;
+    let TBN = mat3x3<f32>(T, B, N);
+    // Sample normal map and decode from [0,1] to [-1,1]
+    let tangent_normal_tex = textureSample(t_normal, s_mat, in.uv).rgb;
+    let tangent_normal = normalize(tangent_normal_tex * 2.0 - 1.0);
+    n = normalize(TBN * tangent_normal);
 #endif
     let n_dot_v = max(dot(n, v), 0.0001);
     if (u.pbr_alpha_flags.w > 199.0) {
@@ -399,12 +422,15 @@ fn pbr_shade(in: VertexOutput) -> vec4<f32> {
     var albedo = u.pbr_base_color.xyz;
     let alpha_sample = u.pbr_alpha_flags.y;
 #endif
+    // Per-vertex nodal color multiplies the material base color (white = off).
+    albedo = albedo * in.color.rgb;
+    let vertex_alpha_sample = alpha_sample * in.color.a;
 
     // Alpha mode handling
     let alpha_mode = i32(u.pbr_alpha_flags.x + 0.5);
     if (alpha_mode == 1) {
         // Mask mode: discard fragments below cutoff
-        if (alpha_sample < u.pbr_emissive_alpha.w) {
+        if (vertex_alpha_sample < u.pbr_emissive_alpha.w) {
             discard;
         }
     }
@@ -644,7 +670,7 @@ fn pbr_shade(in: VertexOutput) -> vec4<f32> {
     }
 #endif
 
-    let final_alpha = select(alpha_sample, 1.0, alpha_mode == 0);
+    let final_alpha = select(vertex_alpha_sample, 1.0, alpha_mode == 0);
     let toon_steps = u.pbr_alpha_flags.w;
     if (toon_steps > 1.5 && toon_steps < 99.0) {
         let lum = max(dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);

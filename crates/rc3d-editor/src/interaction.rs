@@ -511,12 +511,19 @@ pub fn on_cursor_moved(
         window.request_redraw();
         return;
     }
+    // Camera drags own the pointer; do not run gizmo hover picking per move.
+    if ctx.engine.controller.middle_orbit_held
+        || ctx.engine.controller.left_orbit_held
+        || ctx.engine.controller.panning
+    {
+        return;
+    }
     if !ctx.engine.gizmo.visible {
         return;
     }
     if ctx.engine.renderer.is_some() {
         if let Some(ray) = build_pick_ray(ctx.engine, input, window) {
-            gizmo::sync_gizmo_from_selection(&mut ctx.engine.gizmo, &ctx.engine.world.graph);
+            // The gizmo is synced once per rendered frame; only probe handles here.
             ctx.engine.gizmo.hovered = ctx.engine.gizmo.hit_test(&ray).map(|(h, _)| h);
         }
     }

@@ -323,7 +323,6 @@ pub fn pass_markup(
             let flat_pool = &mut renderer.gpu.flat_pool;
             let pipelines = &renderer.gpu.pipelines;
             let font = &mut renderer.gpu.world_label_font;
-            let label_attrs = font.label_attrs();
             crate::world_label::draw_world_labels(
                 device,
                 queue,
@@ -336,9 +335,7 @@ pub fn pass_markup(
                 surface_h as f32,
                 depth_reversed_z,
                 renderer.frame.scene_camera_pos,
-                &mut font.font_system,
-                &mut font.swash_cache,
-                label_attrs,
+                font,
             );
         }
     }

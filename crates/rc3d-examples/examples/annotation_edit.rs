@@ -188,6 +188,8 @@ impl ApplicationHandler for AnnotationEditApp {
                             left_orbit: engine.on_pick.is_none(),
                             pick_on_click: false,
                             camera: true,
+                            pick_on_move: false,
+                            scene_pointer_pick: false,
                         },
                     );
                 }
@@ -225,6 +227,8 @@ impl ApplicationHandler for AnnotationEditApp {
                             left_orbit: engine.on_pick.is_none(),
                             pick_on_click: false,
                             camera: true,
+                            pick_on_move: false,
+                            scene_pointer_pick: false,
                         },
                     );
                 }
@@ -236,6 +240,8 @@ impl ApplicationHandler for AnnotationEditApp {
                         left_orbit: true,
                         pick_on_click: false,
                         camera: true,
+                        pick_on_move: false,
+                        scene_pointer_pick: false,
                     },
                 );
                 window.request_redraw();
@@ -247,6 +253,8 @@ impl ApplicationHandler for AnnotationEditApp {
                         left_orbit: true,
                         pick_on_click: false,
                         camera: false,
+                        pick_on_move: false,
+                        scene_pointer_pick: false,
                     },
                 );
                 use winit::keyboard::PhysicalKey;
@@ -295,6 +303,8 @@ impl ApplicationHandler for AnnotationEditApp {
                         left_orbit: engine.on_pick.is_none(),
                         pick_on_click: false,
                         camera: true,
+                        pick_on_move: false,
+                        scene_pointer_pick: false,
                     },
                 );
             }

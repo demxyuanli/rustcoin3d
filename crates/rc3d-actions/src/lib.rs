@@ -26,7 +26,9 @@ pub use get_bounding_box::GetBoundingBoxAction;
 pub use handle_event::HandleEventAction;
 pub use lod_update::update_all_lod_nodes;
 pub use intersection_detection::{IntersectionDetectionAction, IntersectionResult};
-pub use ray_pick::{DetailInfo, PickDetail, PickHit, PickMode, Ray, RayPickAction};
+pub use ray_pick::{
+    pick_ray, pick_ray_nearest, DetailInfo, PickDetail, PickHit, PickMode, Ray, RayPickAction,
+};
 pub use scene_path::{GetMatrixAction, ScenePath, SearchAction};
 pub use section_plane::SectionPlaneAction;
 pub use markup_tool::{MarkupAction, MarkupTool};

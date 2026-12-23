@@ -70,6 +70,7 @@ pub struct RenderFeatureFlags {
     pub cluster_lights: bool,
     pub omni_shadows: bool,
     pub ldr_fxaa: bool,
+    pub ldr_smaa: bool,
     pub screen_space_edges: bool,
     pub screen_space_selection_outline: bool,
     pub gpu_cull: bool,
@@ -88,6 +89,7 @@ impl Default for RenderFeatureFlags {
             cluster_lights: false,
             omni_shadows: false,
             ldr_fxaa: true,
+            ldr_smaa: false,
             screen_space_edges: false,
             screen_space_selection_outline: true,
             gpu_cull: false,
@@ -118,9 +120,16 @@ pub struct EditorUiContext {
     pub hdr_enabled: bool,
     pub vsync_enabled: bool,
     pub grid_enabled: bool,
+    pub grid_settings: rc3d_render::GridSettings,
+    pub show_origin_trihedron: bool,
+    pub origin_trihedron_size: f32,
+    pub show_mesh_nodes: bool,
+    pub cad_plaster_shading: bool,
     pub hud_enabled: bool,
     pub outline_width: f32,
     pub outline_color: [f32; 4],
+    pub selection_fill_opacity: f32,
+    pub selection_fill_color: [f32; 4],
     pub xray_mode: bool,
     pub ghost_unselected: bool,
     pub ghost_opacity: f32,
@@ -333,6 +342,14 @@ pub struct Export3dPdfDialogState {
     pub options: rc3d_pdf::PdfOptions,
 }
 
+/// Transient state for the "Export screenshot" options dialog (size,
+/// keep-ratio, supersampling antialiasing).
+#[derive(Clone, Debug)]
+pub struct SnapshotDialogState {
+    pub path: std::path::PathBuf,
+    pub options: rc3d_render::SnapshotOptions,
+}
+
 pub struct EditorChromeState {
     pub bottom_tab: Option<BottomTab>,
     pub side_tab: Option<SideTab>,
@@ -366,6 +383,10 @@ pub struct EditorChromeState {
     /// Options from the last confirmed 3D PDF export, so a repeat export
     /// reopens the dialog with the previously tuned view settings.
     pub last_pdf_options: rc3d_pdf::PdfOptions,
+    /// Open "Export screenshot" options dialog, if any.
+    pub snapshot: Option<SnapshotDialogState>,
+    /// Options from the last confirmed screenshot export.
+    pub last_snapshot_options: rc3d_render::SnapshotOptions,
     /// Caption-bar gear "Settings" panel open state (Studio-style title bar).
     pub settings_open: bool,
 }
@@ -396,6 +417,8 @@ impl Default for EditorChromeState {
             caption: CaptionBarState::default(),
             export3d: None,
             last_pdf_options: rc3d_pdf::PdfOptions::default(),
+            snapshot: None,
+            last_snapshot_options: rc3d_render::SnapshotOptions::default(),
             settings_open: false,
         }
     }

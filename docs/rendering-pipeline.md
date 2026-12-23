@@ -62,7 +62,11 @@ Scene Graph → RenderAction → DrawCall[] ──┐
 25. **Blit to swapchain** — Final output
 
 ### Stage 6: Overlays
-26. **Viewport grid** — Ground plane reference grid
+26. **Viewport grid** — Configurable work-plane grid (`rc3d_render::GridSettings`):
+    XY/XZ/YZ plane, rectangular or circular layout, lines or point modes,
+    adjustable origin/step/size/rotation/divisions and base/tenth colors.
+    Optional world-origin XYZ trihedron and mesh-node vertex markers
+    (`show_origin_trihedron`, `show_mesh_nodes`) share the same line overlay pass.
 27. **Viewport borders** — Multi-viewport split dividers
 28. **Markup overlay** — Measurement/markup lines + 3D annotation projection:
     - 2D `MarkupNode` elements (screen-space lines, rects, circles) collected via `collect_markup_lines`
@@ -186,6 +190,9 @@ struct InstanceData {
 ### 6.1 Cascaded Shadow Maps (CSM)
 
 - 4 cascades with log-uniform split scheme
+- Cascade scene bounds aggregate visible draw-call world AABBs
+  (`union_draw_call_aabbs`); scene traversal (`aabb_from_scene`) is only a
+  fallback when no draw call carries bounds
 - Lambda parameter controls split distribution
 - Each cascade: orthographic projection from light perspective
 - 8% blend zone between cascades
@@ -328,3 +335,250 @@ draw calls. Fill pipelines write biased depth, while `edge_overlay_aa` carries
 the opposite signed bias for both forward and reversed-Z so coplanar trim
 edges pass the depth test against fills without bleeding through unrelated
 surfaces.
+
+## 12. Dual Fidelity Pipeline (B-Rep + Mesh)
+
+Both exact surfaces (B-Rep/NURBS) and discrete polygon meshes feed one render
+contract so passes never branch on geometry origin.
+
+### 12.1 Data-specification contract (no direct interface calls)
+
+Geometry kernels and the renderer are decoupled by a versioned, serializable
+data document, not by a trait or callback interface:
+
+- `rc3d_core::geometry_spec` owns `GeometrySpec` (+ `GEOMETRY_SPEC_VERSION`):
+  `spec_id`, `source_revision`, `GeometryFidelity`, `GeometryBounds`, named
+  `GeometryVertex` attributes, triangle `indices`, optional `parts`
+  (material/face ranges), `edge_sets` (feature/wireframe/boundary/silhouette/iso
+  with per-set `EdgeSource`) and `RefinementMode`. `GeometrySpecRequest` is the
+  plain-data evaluation/refinement request (MVP, viewport, camera/light,
+  `FidelityPolicy`, quality scale). `GeometrySpec::key()` / `content_hash()`
+  provide cache identity; `validate()` checks structural invariants. The key is
+  memoized inside the document (`OnceLock`) so per-frame collection only
+  compares cached keys; callers must call `invalidate_key_cache()` after any
+  in-place mutation (refinement, LOD staging).
+- `GeometryFidelity::resolve_edge_style(EdgeStyle)` maps a requested edge style
+  to `EdgeOverlaySource` (`None`, `ProviderEdges`, `ProviderWireEdges`,
+  `MeshDerived`) from metadata alone; render passes never inspect
+  `GeometrySourceKind`.
+- Geometry-side adapters only produce `GeometrySpec` documents:
+  - `rc3d-mesh/src/fidelity.rs` — `mesh_to_geometry_spec`: preserves
+    authored/analytic normals, crease-splits missing normals, extracts welded
+    topology edges or emits explicit topological edges.
+  - `rc3d-nurbs/src/spec.rs` — `NurbsGeometrySpecBuilder`: analytic normals,
+    screen-space adaptive tessellation driven by `GeometrySpecRequest`, exact
+    boundary curve edge sets, content-derived `spec_id` and view-qualified
+    `source_revision`.
+  - External B-Rep kernel adapter (for example a `dogs`/OCCT process): emits the
+    same `GeometrySpec` document (JSON or another serde transport) without
+    linking the geometry kernel into the renderer.
+  - `rc3d-io::geometry_spec` provides JSON file/string codecs
+    (`read_geometry_spec_file`, `parse_geometry_spec_json`, ...) and
+    `geometry_spec_to_scene_graph` / `load_geometry_spec_scene` for
+    out-of-process or file-based exchange.
+  - In-memory path: `IndexedFaceSetNode::from_geometry_spec(spec)` or
+    `rc3d_scene_api::Mesh::from_geometry_spec(spec)`; no serialization needed.
+  - Inverse adapter: `rc3d_mesh::fidelity::geometry_spec_to_triangle_mesh` and
+    `rc3d_scene::resolve_face_set_from_spec` feed CPU-side consumers.
+- Render-side adapter `rc3d-render/src/spec_adapter.rs` —
+  `decode_geometry_spec(&GeometrySpec)` converts named attributes/edge sets into
+  GPU-facing buffers; `GeometrySpecCache` stores decoded documents keyed by
+  `(schema_version, spec_id, source_revision, content_hash)`.
+
+### 12.2 Scene data and render-side cache
+
+- `IndexedFaceSetNode.geometry_spec: Option<GeometrySpec>` carries the data
+  document through the scene graph. When present, the render collector visits
+  it as pure data (`geometry_spec_cache.acquire(spec)`), emits material-group
+  draws, and never touches a geometry provider object. Legacy fields
+  (`fidelity`, `feature_edges`, `wire_edges`) remain for compatibility, while
+  `DynamicSurface` writes both the spec and legacy mirrors.
+- `RenderCollector.geometry_spec_cache` (`GeometrySpecCache`) is bounded LRU
+  and invalidated by `invalidate_geometry_spec(spec_id)` or
+  `invalidate_mesh_cache()`; `collect_geometry_spec(&GeometrySpec, ...)` emits
+  a draw call directly from data. `geometry_spec_request(...)` builds a
+  `GeometrySpecRequest` document that a host can route to any geometry adapter
+  (in-process, worker thread or IPC); the renderer holds no reference to it.
+- Internal CPU consumers read the same document: `GetBoundingBoxAction`,
+  `RayPickAction`, `IntersectionDetectionAction`, `rc3d-pdf` export and the
+  scene-api `Mesh` shape fall back to legacy Coordinate3 data only when
+  `geometry_spec` is `None`.
+- The render decode path honors `parts` for material groups (`material_slot`
+  indexing `IndexedFaceSetNode.materials`) and builds meshlet data for large
+  specs; validation rejects malformed part ranges, non-triangle index buffers,
+  out-of-range indices and non-finite attributes/bounds. `Silhouette` edge sets
+  are decoded separately and override triangle-derived silhouettes through
+  `resolve_edge_style_with_silhouette`.
+- The pipeline (fill, depth prepass, edge overlay, hidden-line, HLR, wireframe)
+  consumes only decoded `GeometrySpec` buffers plus `GeometryFidelity` policy;
+  no pass branches on B-Rep vs mesh origin.
+
+### 12.3 Closed-loops
+
+- **World labels**: rasterized glyph masks + SDFs are cached in an LRU inside
+  `WorldLabelFont` keyed by font, style, text and raster pixel size.
+- **Exact loop**: geometry source -> `GeometrySpec` document ->
+  `IndexedFaceSet.geometry_spec` -> render-side decode -> GPU.
+  `rc3d-engine-api/src/refinement.rs` (`GeometryRefinementRuntime`) drives the
+  runtime loop: after camera updates it snapshots the active camera (or all
+  layout viewport cameras via `layout_refinement_cameras`), gathers each bound
+  node's render-traversal model matrix, builds a plain-data
+  `GeometrySpecRequest` when the view/policy signature changes and the camera
+  has settled, invokes the registered geometry-side adapter closure, and writes
+  the returned `GeometrySpec` back into the node (plus legacy mirrors and
+  same-scope property siblings). Multi-viewport frames merge per-node demand by
+  selecting the visible camera with the smallest world units per pixel.
+  Synchronous binding via `Engine::geometry_refinement_mut()`
+  (`bind_nurbs_builder` / `bind_nurbs_surface` / `bind_refiner`) or
+  asynchronous queue binding via `bind_async(node)` +
+  `GeometrySpecRequestDocument` / `GeometrySpecResponseDocument` envelopes
+  (`Engine::take_refinement_requests` / `submit_refinement_response`), which
+  support worker threads, IPC, pipes and JSON files through the `rc3d-io`
+  request/response codecs. Responses are validated, matched by request id and
+  spec id, normalized to a fresh revision, and retired revisions are reclaimed
+  from `RenderCollector.geometry_spec_cache`. The renderer never sees the
+  adapter. Feature edges come from exact boundary or trim curves, never
+  dihedral angles.
+- **Mesh loop**: STL/OBJ/glTF/FBX importers build a `GeometrySpec` at import
+  time through `rc3d_io::geometry_spec::geometry_spec_from_imported_mesh`
+  (attached via `attach_geometry_spec_to_node` beside legacy mirrors); authored
+  attributes stay untouched (OBJ `vn`, glTF/FBX normals/UVs), OBJ material
+  slots become `GeometryPart`s, missing normals use crease splitting, and
+  feature edges use welded topology. Refinement is limited to LOD/meshlet swaps
+  and optional displacement/subdivision data, never re-averaging authored
+  normals. `streaming_lod` handles standalone static spec-backed large meshes
+  (`IndexedFaceSet.geometry_spec` without legacy `Coordinate3`): it rebuilds
+  preview stages directly from the source document into `spec_stages` and
+  applies/restores `GeometrySpec` + `coord_index` without requiring vertex
+  point arrays; legacy paired nodes still sync their spec mirror at each stage.
+  Stage generation uses spec-native `decimate_geometry_spec`, which copies
+  vertex attributes verbatim (authored/analytic normals, UVs, tangents),
+  preserves `fidelity`, `edge_sets` and `bounds`, and rebuilds `parts`
+  (`material_slot` + `face_id`) from the source partitions.
+- **Shared render stage**: inverse-transpose normal transform, polygon-offset
+  depth stability for fill vs edge overlay, directional FXAA, and the same
+  solid/wireframe/edge passes consume both outputs identically.
+- **Export loop**: `write_ascii_stl_spec`, `write_binary_stl_spec`,
+  `serialize_obj_from_spec` and `write_obj_spec` consume the same
+  `GeometrySpec` document (including `parts` material runs); the PDF extractor
+  consumes spec-backed nodes and preserves active material textures for both
+  spec and legacy paths. `nurbs_spec_viewer` demonstrates the exact NURBS loop
+  end to end: `NurbsGeometrySpecBuilder::build_spec(request)` ->
+  `IndexedFaceSetNode::from_geometry_spec(spec)` -> render, with the node bound
+  to `GeometryRefinementRuntime` for camera-settle re-evaluation.
+
+### 12.4 Interface and integration docs
+
+- Interface contract, API surface, invariants, errors and versioning:
+  [geometry-spec-interface.md](geometry-spec-interface.md).
+- Third-party geometry kernel / mesh pipeline onboarding (in-process,
+  worker thread, IPC, file transport):
+  [geometry-spec-integration.md](geometry-spec-integration.md).
+
+## 13. Mayo / OCCT Rendering Parity
+
+Features matched against Mayo CAD (OpenCASCADE AIS/Prs3d/V3d):
+
+| Mayo feature | rustcoin3d implementation |
+|---|---|
+| `Graphic3d_NOM_PLASTER` default CAD material | `MaterialNode::plaster()` / `MaterialElement::plaster()` / `Material::plaster()` presets; `Renderer::set_cad_plaster_shading(true)` forces matte PBR/Phong shading (metallic 0, roughness 0.95, near-zero specular) across opaque, transparent, instanced and meshlet draw paths |
+| `SetIsoOnTriangulation(true)` parametric curves | `EdgeSetKind::Iso` edge set emitted by `NurbsGeometrySpecBuilder`; `GeometrySpec::feature_edges()` / `wire_edges()` include isolines |
+| `Aspect_Grid` privileged planes / circular / points | `rc3d_render::grid::GridSettings` (plane, kind, draw mode, origin, step, size, rotation, divisions, base/tenth colors) driven by Studio/Editor render inspector |
+| Viewer origin trihedron | `Renderer::show_origin_trihedron` + `origin_trihedron_size` drawn by `pass_origin_trihedron` |
+| `MeshVS_DA_DisplayNodes` | `Renderer::show_mesh_nodes` draws world-space vertex crosses derived from mesh draw calls (`pass_mesh_node_markers`) |
+| Section capping + hatching | Already covered by `SectionPlaneNode` / `SectionCapStyle` and `section_cap.wgsl` / `section_cap_mesh.wgsl` |
+| Hidden line removal (`Prs3d_TOH_PolyAlgo`) | Already covered by `DisplayMode::HiddenLine` (`pass_hidden.rs`) |
+| Offscreen high-res snapshot + 4x AA (`V3d_View::ToPixMap`: width/height, keep ratio) | `rc3d_render::SnapshotOptions` (`width`, `height`, `keep_aspect_ratio`, `supersample` 1/2/4) + `Renderer::render_to_image_with_options` / `Engine::render_to_image(_with_options)` (render at `factor * size`, box downsample); when capture aspect differs from the active viewport, draw-call clip-space X is rescaled to the capture aspect without resizing the surface or mutating camera projection; Studio/Editor "Export screenshot" opens the snapshot options dialog |
+| Live anti-aliasing (4x MSAA) | LDR film path executes either directional FXAA or the two-pass SMAA chain (`smaa_edge.wgsl` -> R8 edge mask -> orientation-aware `smaa_blend.wgsl`); `Renderer::set_ldr_smaa(true)` / `set_ldr_fxaa(true)` select the mode mutually exclusively for the swapchain path; offscreen viewport textures, interaction downscale frames and snapshot exports temporarily suspend SMAA and use their extent-sized LDR FXAA film path, restoring the caller's AA mode afterwards. Exposed in Studio/Editor View > Render features as `LDR FXAA` / `LDR SMAA` toggles; `import_viewer --aa=fxaa|smaa|off` selects it for demos. |
+| Selection fill highlight (`Prs3d_TypeOfHighlight_Selected`) | `selection_outline_composite.wgsl` adds an additive tint over visible selected pixels (mask visibility-gated, occluded pixels excluded) controlled by `Renderer::selection_fill_opacity` (default 0.22) and `Renderer::selection_fill_color` (default Mayo/OCCT sky blue `#80C8FF`), alongside the independently colored screen-space outline. Studio/Editor render inspector exposes both the fill strength slider and fill color picker. |
+| Default CAD background gradient | `BackgroundSettings::mayo_cad_gradient()` reproduces the OCCT/Mayo `#8094FF` top to `#FFFFFF` bottom vertical gradient; Studio/Editor View > Background exposes a "Mayo CAD gradient" preset. |
+| `MeshVS_DMF_Shrink` / `MeshVS_DA_ShrinkCoeff` | `rc3d_core::geometry_presentation::shrink_geometry_spec` pulls every triangle toward its centroid by the shrink coefficient in `(0, 1]`, de-indexes shared vertices into separated elements, shrinks wireframe/feature edge pairs toward their midpoints and derives a fresh spec identity/cache key; `rc3d_mesh::shrink_mesh` / `TriangleMesh::shrink` provide the CPU-mesh equivalent preserving normals/UVs/tangents; `IndexedFaceSetNode::apply_shrink` toggles the display mode on data-backed nodes. |
+| `MeshVS_NodalColorPrsBuilder` | Per-vertex RGBA nodal colors carried in `GeometrySpec::nodal_colors` (validated to match vertex count) and decoded into the GPU `Vertex` attribute location 4 (`color: vec4<f32>` at 16-byte stride); PBR, Phong, flat-color, cube-capture and custom-material shaders multiply vertex color into albedo/alpha so scalar fields interpolate smoothly across triangles. `rc3d_scene::annotation::NodalColorPrsBuilder` + `NodalColorMap` (CoolWarm, Jet, Viridis, Rainbow, Grayscale, optional range/alpha/invert) map per-node scalar fields into colors (`apply_to_spec` / `apply_to_face_set`), and `IndexedFaceSetNode::apply_nodal_colors` exposes the builder on nodes; legacy `IndexedFaceSetNode::nodal_colors` are matched onto decoded spec vertices at traversal time. |
+| Frame submission efficiency | `MaterialLibrary` maps use copy-on-write `Arc<HashMap>` with a revision counter so the per-frame collector reset and renderer handoff are O(1) pointer clones; `Engine::render_with_overlay` swaps `collector.draw_calls` with `cached_draw_calls` instead of deep-cloning the draw list each frame. When `SceneGraph::has_any_dirty()` is false and `state_revision`, selection/tints, hidden nodes, materials revision, display mode and ghost/xray settings match the last traversal, the engine's static-frame fast path skips collector reset, scene traversal, markup/section/light collection, camera application and effect re-collection, replaying cached draw calls and effect commands instead. `SceneGraph::get_mut` bumps `state_revision`, so any external mutation safely forces a fresh traversal. FlatDrawCache rebuild is gated to the parallel-traversal path, `update_lod_levels` / `update_camera_recursive` use iterative stacks without per-node child-vector clones, and camera-node updates only touch the graph when camera values actually differ. The engine passes its static-frame decision to `Renderer::set_scene_input_static`; when set, `bvh_frustum_cull` replays cached `static_visible_indices` without BVH AABB diffing or tree queries (incremental BVH updates clear the static cache whenever scene input changes) and pass orchestration skips sorting solid/edge/selected draw orders. Secondary per-frame tree walks (refinement camera harvesting, LOD level updates, stereo eye collection, gizmo synchronization, cube camera probe scans, HUD markup text line layout) are gated on scene revision, camera movement or renderer extent, while `reclaim_retired_spec_revisions` still drains retired geometry-spec caches every frame. In the release `large_scene_stress` benchmark (9997 draws, 9.2M triangles), stationary-frame `bvh_frustum_cull` dropped from ~2.15 ms to ~0.01 ms and sorting from ~0.24 ms to ~0.00 ms (CPU spans logged via `RUST_LOG=rc3d_render=debug`). |
+
+Remaining Mayo-specific differences (not yet implemented, lower priority):
+- MSAA 4x on the live swapchain (rustcoin3d uses FXAA/SMAA and offers 1x/2x/4x supersampling for offscreen snapshots).
+
+## 14. Camera Interaction Smoothing & Frame Pacing
+
+Mouse orbit, pan and wheel zoom are decoupled from raw event timing:
+
+- `CameraController::orbit` / `pan` / `zoom` accumulate pending input
+  (orbit/pitch deltas, world-space pan translation, log-distance zoom) instead
+  of mutating the camera in one event step.
+- `CameraController::advance(dt)` eases pending motion into the camera with
+  frame-rate independent exponential smoothing (`ORBIT_TAU_SEC` /
+  `PAN_TAU_SEC` 35 ms, `ZOOM_TAU_SEC` 70 ms; pitch clamped to the pole limit;
+  smoothing step clamped by `MAX_SMOOTH_DT` 33 ms so a frame hitch resolves
+  gradually instead of jumping; leftover input snapped to zero within
+  `MOTION_EPS`). `Engine::render_with_overlay` calls it (using an
+  `Instant`-measured dt clamped to 100 ms) before updating camera nodes or
+  overlay viewports, so multiple cursor events delivered between frames become
+  continuous motion and discrete wheel notches glide.
+- `set_view_preset`, `set_view_from_direction`, `fit_bounds`, bookmark recall and
+  walk-mode toggles clear pending motion so presets remain instantaneous.
+- `is_flying` / `is_smoothing` drive continuous redraw. Studio's redraw policy
+  (`rc3d-studio/src/redraw.rs`) includes main and all viewport camera
+  controllers in `camera_wants_continuous_redraw`. When `should_keep_redrawing`
+  is true (camera held, smoothing/fly-to active, gizmo/nav-cube drag,
+  markup/selection drag), each presented frame schedules the next
+  `RedrawKind::Full`; the event loop itself stays on event-driven
+  `ControlFlow::Wait` instead of busy-spinning with `ControlFlow::Poll` against
+  the vsync-limited swapchain. Idle pointer motion over UI chrome is coalesced
+  by `schedule_pointer_redraw` and only requests `RedrawKind::UiOnly` at most
+  once per 16 ms.
+- Editor pointer routing (`EventRouteOpts::editor()`) sets `pick_on_move: false`
+  and `scene_pointer_pick: false`, so idle cursor motion over the viewport and
+  button press/release do not run `HandleEventAction` picking when the scene has
+  no enabled `EventCallback` nodes. Pointer routing additionally skips that
+  traversal while a camera orbit/pan drag is held, and `interaction::on_cursor_moved`
+  bypasses gizmo hover hit testing during camera drag. Cursor icon updates are
+  deduplicated in `HostState.last_cursor` so Win32 `SetCursor` is only called when
+  the shape actually changes.
+- `RayPickAction` (`rc3d-actions/src/ray_pick/mesh_pick.rs`) caches **local-space**
+  BVHs: `GeometrySpec` BVHs are keyed by `GeometrySpecKey` alone and procedural
+  `IndexedFaceSet` BVHs by `(NodeId, FNV-1a hash of Coordinate3 points + coord_index)`.
+  Each cache is a bounded `lru::LruCache` (64 entries, least-recently-used eviction)
+  rather than an unbounded map that clears wholesale on overflow. Meshes below 4096
+  triangles test triangles directly. Picking transforms the world ray by the node's
+  inverse model matrix, casts in local space, then scales `t` back and transforms
+  the hit normal by the inverse transpose (sign-corrected for negative determinants).
+  Moving, rotating, or scaling a node therefore never rebuilds a BVH. In-place edits
+  to legacy `Coordinate3`/`coord_index` data change the content hash and
+  automatically invalidate the procedural cache.
+  Traversal avoids deep-copying geometry into `State`: `RayPickAction` tracks the
+  active `Coordinate3` NodeId per Separator scope and borrows its point slice directly
+  from the scene graph, while `Normal`/`TextureCoordinate2`/`Material` payloads are
+  not cloned at all.
+  `rc3d_mesh::Bvh::from_triangles` builds nodes with precomputed centroids and
+  in-place median partitioning, and stores the post-order **root node index** so
+  `intersect_ray`/`triangles_touching_frustum` start at the actual root rather than
+  node 0. Warm picks on a 22k-triangle STL spend ~0.02 ms in BVH lookup+caster;
+  the one-time cold BVH build is ~60 ms in a debug build.
+- Renderer and export traversals use the same zero-copy property resolution:
+  `RenderCollector` (`render_action/visit.rs`, via `PropertyScope`),
+  `GetBoundingBoxAction`, `IntersectionDetectionAction` and the U3D PDF
+  `MeshCollector` track the active `Coordinate3` / `Normal` /
+  `TextureCoordinate2` `NodeId` per Separator scope and borrow vertex slices
+  directly from the scene graph. No vertex/normal/UV buffers are cloned into
+  `State`, so `State::push_all()` clones only lightweight property elements even
+  with deeply nested Separators and large models.
+- Material and light state is shared instead of deep-cloned: `MaterialElement`
+  stores its texture paths and `custom_wgsl` as `Option<Arc<str>>`, and
+  `LightElement.lights` is an `Arc<Vec<LightData>>` (mutation via
+  `Arc::make_mut`). `RenderCollector` memoizes node-to-`MaterialElement`
+  resolution per `NodeId` keyed by a content hash of the resolved
+  `MaterialNode` (including `MaterialLibrary` overrides), rebuilding only when
+  the material changes; `DrawCall` texture/shader paths clone the shared `Arc`
+  instead of allocating new strings per draw.
+- Overlay viewports (nav cube) cache their per-tile depth textures in
+  `QuadViewTile.depth` and reuse them across frames while dimensions match,
+  avoiding per-frame GPU texture creation/destruction during camera motion.
+- GPU timestamp profiler (`rc3d-render/src/profiler.rs`) performs asynchronous
+  readback using a ring of staging buffers: `GpuTimer::collect` kicks
+  `map_async` and harvests completed samples with non-blocking
+  `device.poll(PollType::Poll)` instead of calling
+  `poll(PollType::wait_indefinitely())`. Frame N+1 can therefore be encoded and
+  submitted while frame N is still on the GPU, keeping CPU-side UI/input work
+  off the vsync critical path and eliminating periodic missed-vsync frame
+  pacing gaps during mouse orbit/pan/zoom.

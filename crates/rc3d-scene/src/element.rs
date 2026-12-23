@@ -1,6 +1,7 @@
 use rc3d_core::math::{Mat4, Vec3};
 use rc3d_core::{Appearance, DisplayMode, EdgeStyle, FillStyle};
 use std::any::Any;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ElementId(pub u16);
@@ -131,13 +132,15 @@ pub struct MaterialElement {
     pub base_color: Vec3,
     pub metallic: f32,
     pub roughness: f32,
-    pub albedo_texture: Option<String>,
-    pub normal_texture: Option<String>,
+    /// Texture paths are shared via `Arc<str>` so cloning the element across
+    /// Separator scopes and emitting draw calls never re-allocates strings.
+    pub albedo_texture: Option<Arc<str>>,
+    pub normal_texture: Option<Arc<str>>,
     pub opacity: f32,
     pub emissive_color: Vec3,
-    pub emissive_texture: Option<String>,
-    pub metallic_roughness_texture: Option<String>,
-    pub occlusion_texture: Option<String>,
+    pub emissive_texture: Option<Arc<str>>,
+    pub metallic_roughness_texture: Option<Arc<str>>,
+    pub occlusion_texture: Option<Arc<str>>,
     pub alpha_mode: crate::AlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
@@ -160,8 +163,25 @@ pub struct MaterialElement {
     pub toon_steps: f32,
     pub visualize_normals: bool,
     pub visualize_depth: bool,
-    pub custom_wgsl: Option<String>,
+    pub custom_wgsl: Option<Arc<str>>,
     pub custom_uniforms: [f32; 4],
+}
+
+impl MaterialElement {
+    /// CAD matte plaster preset equivalent to OCCT `Graphic3d_NOM_PLASTER`.
+    pub fn plaster() -> Self {
+        Self {
+            diffuse: Vec3::new(0.82, 0.82, 0.82),
+            ambient: Vec3::new(0.20, 0.20, 0.20),
+            specular: Vec3::new(0.02, 0.02, 0.02),
+            shininess: 1.0,
+            base_color: Vec3::new(0.82, 0.82, 0.82),
+            roughness: 0.95,
+            specular_factor: 0.03,
+            specular_color_factor: Vec3::ONE,
+            ..Default::default()
+        }
+    }
 }
 
 impl Default for MaterialElement {
@@ -173,7 +193,7 @@ impl Default for MaterialElement {
             shininess: 0.0,
             base_color: Vec3::new(0.94, 0.94, 0.94),
             metallic: 0.0,
-            roughness: 0.35,
+            roughness: 0.85,
             albedo_texture: None,
             normal_texture: None,
             opacity: 1.0,
@@ -187,7 +207,7 @@ impl Default for MaterialElement {
             anisotropic: 0.0,
             clearcoat_factor: 0.0,
             clearcoat_roughness: 0.0,
-            specular_factor: 1.0,
+            specular_factor: 0.4,
             specular_color_factor: Vec3::ONE,
             transmission_factor: 0.0,
             ior: 1.5,
@@ -215,7 +235,9 @@ impl Element for MaterialElement {
 
 #[derive(Clone, Debug, Default)]
 pub struct LightElement {
-    pub lights: Vec<LightData>,
+    /// Shared light list so cloning the element across Separator scopes only
+    /// increments a refcount; mutation goes through `Arc::make_mut`.
+    pub lights: Arc<Vec<LightData>>,
 }
 
 #[derive(Clone, Debug)]

@@ -82,7 +82,7 @@ pub(super) fn encode_swapchain_overlays(
 
     let ti_hud = renderer.gpu_timer.begin(&mut encoder, "HUD+Overlay");
 
-    // Ground plane grid overlay
+    // Work-plane grid overlay
     if renderer.grid_enabled {
         pass_grid::pass_grid(
             renderer,
@@ -90,7 +90,28 @@ pub(super) fn encode_swapchain_overlays(
             view,
             &depth_view,
             renderer.frame.scene_vp,
-            renderer.frame.scene_camera_pos,
+            ctx.depth_reversed_z,
+        );
+    }
+
+    if !renderer.overlay_pass && renderer.show_origin_trihedron {
+        pass_grid::pass_origin_trihedron(
+            renderer,
+            &mut encoder,
+            view,
+            &depth_view,
+            renderer.frame.scene_vp,
+            ctx.depth_reversed_z,
+        );
+    }
+
+    if !renderer.overlay_pass && renderer.show_mesh_nodes {
+        pass_grid::pass_mesh_node_markers(
+            renderer,
+            &mut encoder,
+            view,
+            &depth_view,
+            renderer.frame.scene_vp,
             ctx.depth_reversed_z,
         );
     }

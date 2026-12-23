@@ -8,6 +8,9 @@ use crate::{
 pub struct GetBoundingBoxAction {
     pub state: State,
     pub bounding_box: Aabb,
+    /// Active Coordinate3 node per Separator scope. Coordinates are resolved
+    /// directly from the graph instead of being cloned into `State`.
+    coordinate_stack: Vec<Option<NodeId>>,
 }
 
 impl GetBoundingBoxAction {
@@ -15,12 +18,23 @@ impl GetBoundingBoxAction {
         Self {
             state: State::new(),
             bounding_box: Aabb::empty(),
+            coordinate_stack: vec![None],
         }
     }
 
     fn union_local_aabb(&mut self, local: Aabb) {
         let world = local.transform(self.state.model_matrix());
         self.bounding_box = self.bounding_box.union(&world);
+    }
+
+    fn coordinate_points<'a>(&self, graph: &'a SceneGraph) -> &'a [Vec3] {
+        let Some(id) = self.coordinate_stack.last().copied().flatten() else {
+            return &[];
+        };
+        match graph.get(id).map(|entry| &entry.data) {
+            Some(NodeData::Coordinate3(coord)) => coord.point.as_slice(),
+            _ => &[],
+        }
     }
 }
 
@@ -41,29 +55,34 @@ impl TraversalMatrices for GetBoundingBoxAction {
 impl SceneVisitor for GetBoundingBoxAction {
     fn enter_separator(&mut self) {
         self.state.push_all();
+        let top = self.coordinate_stack.last().copied().flatten();
+        self.coordinate_stack.push(top);
     }
 
     fn leave_separator(&mut self) {
         self.state.pop_all();
+        if self.coordinate_stack.len() > 1 {
+            self.coordinate_stack.pop();
+        }
     }
 
     fn visit_node(
         &mut self,
-        _graph: &SceneGraph,
-        _node: NodeId,
+        graph: &SceneGraph,
+        node: NodeId,
         entry: &NodeEntry,
     ) -> ChildPolicy {
         match &entry.data {
             NodeData::IndexedLineSet(ils) => {
-                let coord = self.state.coordinate();
+                let points = self.coordinate_points(graph);
                 let m = self.state.model_matrix();
                 for i in (0..ils.coord_index.len()).step_by(2) {
                     if i + 1 < ils.coord_index.len() {
                         let a = ils.coord_index[i].max(0) as usize;
                         let b = ils.coord_index[i + 1].max(0) as usize;
-                        if a < coord.points.len() && b < coord.points.len() {
-                            let wa = m.transform_point3(coord.points[a]);
-                            let wb = m.transform_point3(coord.points[b]);
+                        if a < points.len() && b < points.len() {
+                            let wa = m.transform_point3(points[a]);
+                            let wb = m.transform_point3(points[b]);
                             self.bounding_box =
                                 self.bounding_box.union(&rc3d_core::Aabb::from_point(wa));
                             self.bounding_box =
@@ -133,6 +152,9 @@ impl SceneVisitor for GetBoundingBoxAction {
                 ChildPolicy::Recurse
             }
             NodeData::Coordinate3(coord) => {
+                if let Some(top) = self.coordinate_stack.last_mut() {
+                    *top = Some(node);
+                }
                 let model = self.state.model_matrix();
                 for p in &coord.point {
                     let wp = model.transform_point3(*p);
@@ -142,8 +164,7 @@ impl SceneVisitor for GetBoundingBoxAction {
             }
             NodeData::Triangle(_) => {
                 let model = self.state.model_matrix();
-                let coords = self.state.coordinate();
-                for p in &coords.points {
+                for p in self.coordinate_points(graph) {
                     let wp = model.transform_point3(*p);
                     self.bounding_box = self.bounding_box.union(&Aabb::from_point(wp));
                 }
@@ -151,10 +172,20 @@ impl SceneVisitor for GetBoundingBoxAction {
             }
             NodeData::IndexedFaceSet(ifs) => {
                 let model = self.state.model_matrix();
-                let coords = self.state.coordinate();
+                if let Some(spec) = &ifs.geometry_spec {
+                    if let Ok(resolved) = crate::geometry_view::resolve_face_set_from_spec(spec) {
+                        for p in &resolved.positions {
+                            let wp = model.transform_point3(*p);
+                            self.bounding_box =
+                                self.bounding_box.union(&Aabb::from_point(wp));
+                        }
+                    }
+                    return ChildPolicy::Skip;
+                }
+                let points = self.coordinate_points(graph);
                 for &ci in &ifs.coord_index {
-                    if ci >= 0 && (ci as usize) < coords.points.len() {
-                        let wp = model.transform_point3(coords.points[ci as usize]);
+                    if ci >= 0 && (ci as usize) < points.len() {
+                        let wp = model.transform_point3(points[ci as usize]);
                         self.bounding_box = self.bounding_box.union(&Aabb::from_point(wp));
                     }
                 }

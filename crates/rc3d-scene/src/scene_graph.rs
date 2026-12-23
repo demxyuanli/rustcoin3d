@@ -30,6 +30,11 @@ pub struct SceneGraph {
     /// Cross-node field connections (`SoField::connectFrom`).
     #[serde(default)]
     pub(crate) field_graph: crate::field_graph::FieldGraph,
+    /// Monotonic revision bumped on any state mutation that can affect rendering
+    /// (including selection, tints, per-node style and `get_mut` access).
+    /// Used by the engine's static-frame fast path to skip redundant traversal.
+    #[serde(default, skip_serializing)]
+    state_revision: u64,
 }
 
 impl SceneGraph {
@@ -42,7 +47,19 @@ impl SceneGraph {
             face_tints: HashMap::new(),
             edge_tints: HashMap::new(),
             field_graph: crate::field_graph::FieldGraph::default(),
+            state_revision: 0,
         }
+    }
+
+    #[inline]
+    fn touch(&mut self) {
+        self.state_revision = self.state_revision.wrapping_add(1);
+    }
+
+    /// Revision of render-relevant graph state (see field docs).
+    #[inline]
+    pub fn state_revision(&self) -> u64 {
+        self.state_revision
     }
 
     pub fn add_root(&mut self, data: NodeData) -> NodeId {
@@ -59,6 +76,7 @@ impl SceneGraph {
             dirty_flags: 0,
         });
         self.roots.push(id);
+        self.touch();
         id
     }
 
@@ -81,6 +99,7 @@ impl SceneGraph {
         if let Some(entry) = self.nodes.get_mut(parent) {
             entry.children.push(id);
         }
+        self.touch();
         id
     }
 
@@ -104,6 +123,7 @@ impl SceneGraph {
             let idx = index.min(entry.children.len());
             entry.children.insert(idx, id);
         }
+        self.touch();
         id
     }
 
@@ -127,6 +147,7 @@ impl SceneGraph {
             }
         }
 
+        self.touch();
         let old_parent = self.parent(id);
         let old_idx = match old_parent {
             Some(p) => self
@@ -183,6 +204,7 @@ impl SceneGraph {
             Some(entry) => (entry.parent, entry.children.clone()),
             None => return,
         };
+        self.touch();
 
         // Unlink from parent
         if let Some(pid) = parent_id {
@@ -213,6 +235,10 @@ impl SceneGraph {
     }
 
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut NodeEntry> {
+        if !self.nodes.contains_key(id) {
+            return None;
+        }
+        self.touch();
         self.nodes.get_mut(id)
     }
 
@@ -223,6 +249,7 @@ impl SceneGraph {
             entry.display_mode = Some(mode);
             entry.fill_style = None;
             entry.edge_style = None;
+            self.touch();
         }
     }
 
@@ -232,36 +259,42 @@ impl SceneGraph {
             entry.display_mode = None;
             entry.fill_style = None;
             entry.edge_style = None;
+            self.touch();
         }
     }
 
     pub fn set_fill_style(&mut self, id: NodeId, fill: FillStyle) {
         if let Some(entry) = self.nodes.get_mut(id) {
             entry.fill_style = Some(fill);
+            self.touch();
         }
     }
 
     pub fn set_edge_style(&mut self, id: NodeId, edges: EdgeStyle) {
         if let Some(entry) = self.nodes.get_mut(id) {
             entry.edge_style = Some(edges);
+            self.touch();
         }
     }
 
     pub fn clear_fill_style(&mut self, id: NodeId) {
         if let Some(entry) = self.nodes.get_mut(id) {
             entry.fill_style = None;
+            self.touch();
         }
     }
 
     pub fn clear_edge_style(&mut self, id: NodeId) {
         if let Some(entry) = self.nodes.get_mut(id) {
             entry.edge_style = None;
+            self.touch();
         }
     }
 
     pub fn set_name(&mut self, id: NodeId, name: impl Into<String>) {
         if let Some(entry) = self.nodes.get_mut(id) {
             entry.name = Some(name.into());
+            self.touch();
         }
     }
 
@@ -277,7 +310,9 @@ impl SceneGraph {
 
     /// Resolve PMI names on every `AnnotationSet` and stamp unbound points.
     pub fn bind_pmi(&mut self) -> usize {
-        crate::annotation::bind_scene_pmi(self)
+        let count = crate::annotation::bind_scene_pmi(self);
+        self.touch();
+        count
     }
 
     /// Apply a named HOOPS-style visual style to this node (typically a Separator).
@@ -286,6 +321,7 @@ impl SceneGraph {
             entry.display_mode = Some(style.appearance.to_display_mode());
             entry.fill_style = Some(style.appearance.fill);
             entry.edge_style = Some(style.appearance.edges);
+            self.touch();
         }
     }
 
@@ -318,6 +354,7 @@ impl SceneGraph {
         if let Some(entry) = self.get_mut(id) {
             if let NodeData::Lod(lod) = &mut entry.data {
                 lod.range_scale = scale;
+                self.touch();
                 return true;
             }
         }
@@ -331,23 +368,31 @@ impl SceneGraph {
     pub fn select(&mut self, id: NodeId) {
         if self.nodes.contains_key(id) {
             self.selected.insert(id);
+            self.touch();
         }
     }
 
     pub fn deselect(&mut self, id: NodeId) {
-        self.selected.remove(&id);
+        if self.selected.remove(&id) {
+            self.touch();
+        }
     }
 
     pub fn toggle_selection(&mut self, id: NodeId) {
         if self.selected.contains(&id) {
             self.selected.remove(&id);
+            self.touch();
         } else if self.nodes.contains_key(id) {
             self.selected.insert(id);
+            self.touch();
         }
     }
 
     pub fn clear_selection(&mut self) {
-        self.selected.clear();
+        if !self.selected.is_empty() {
+            self.selected.clear();
+            self.touch();
+        }
     }
 
     /// Map a picked triangle index to a CAD face id (cube: `tri / 2`; IFS: `face_ids`).
@@ -372,10 +417,13 @@ impl SceneGraph {
         } else {
             tints.push(FaceTint { id, color });
         }
+        self.touch();
     }
 
     pub fn clear_face_tints(&mut self, node: NodeId) {
-        self.face_tints.remove(&node);
+        if self.face_tints.remove(&node).is_some() {
+            self.touch();
+        }
     }
 
     pub fn face_tints(&self, node: NodeId) -> &[FaceTint] {
@@ -403,10 +451,13 @@ impl SceneGraph {
                 color,
             });
         }
+        self.touch();
     }
 
     pub fn clear_edge_tints(&mut self, node: NodeId) {
-        self.edge_tints.remove(&node);
+        if self.edge_tints.remove(&node).is_some() {
+            self.touch();
+        }
     }
 
     pub fn edge_tints(&self, node: NodeId) -> &[EdgeTint] {
@@ -423,6 +474,7 @@ impl SceneGraph {
                 self.selected.insert(id);
             }
         }
+        self.touch();
     }
 
     pub fn is_selected(&self, id: NodeId) -> bool {
@@ -472,6 +524,7 @@ impl SceneGraph {
     }
 
     pub fn selection_set_mut(&mut self, name: &str) -> &mut HashSet<NodeId> {
+        self.touch();
         self.selection_sets.entry(name.to_string()).or_default()
     }
 
@@ -486,6 +539,7 @@ impl SceneGraph {
         for id in valid {
             set.insert(id);
         }
+        self.touch();
     }
 
     /// Remove nodes from a named selection set.
@@ -494,6 +548,7 @@ impl SceneGraph {
             for &id in ids {
                 set.remove(&id);
             }
+            self.touch();
         }
     }
 
@@ -501,12 +556,18 @@ impl SceneGraph {
     pub fn selection_set_select(&mut self, name: &str) {
         if let Some(set) = self.selection_sets.get(name) {
             self.selected = set.clone();
+            self.touch();
         }
     }
 
     /// Delete a named selection set.
     pub fn selection_set_delete(&mut self, name: &str) -> bool {
-        self.selection_sets.remove(name).is_some()
+        if self.selection_sets.remove(name).is_some() {
+            self.touch();
+            true
+        } else {
+            false
+        }
     }
 
     /// Marks every field on each node in the subtree as dirty (e.g. after a structural edit).
@@ -537,23 +598,14 @@ impl SceneGraph {
     /// Walk from each root accumulating Transform matrices, then call
     /// `LodNode::select_level(distance)` for each LodNode found.
     pub fn update_lod_levels(&mut self, camera_pos: rc3d_core::math::Vec3) {
-        let roots = self.roots().to_vec();
-        for &root in &roots {
-            self.update_lod_recursive(root, camera_pos, rc3d_core::math::Mat4::IDENTITY);
+        let mut stack: Vec<(NodeId, rc3d_core::math::Mat4)> = Vec::new();
+        for &root in self.roots().iter().rev() {
+            stack.push((root, rc3d_core::math::Mat4::IDENTITY));
         }
-    }
-
-    fn update_lod_recursive(
-        &mut self,
-        node: NodeId,
-        camera_pos: rc3d_core::math::Vec3,
-        model: rc3d_core::math::Mat4,
-    ) -> rc3d_core::math::Mat4 {
-        // Read transform and children under immutable borrow
-        let (local_model, is_lod, children) = {
-            let entry = match self.get(node) {
-                Some(e) => e,
-                None => return model,
+        let mut updates: Vec<(NodeId, f32)> = Vec::new();
+        while let Some((node, model)) = stack.pop() {
+            let Some(entry) = self.get(node) else {
+                continue;
             };
             let local_model = match &entry.data {
                 NodeData::Transform(t) => {
@@ -567,25 +619,32 @@ impl SceneGraph {
                 NodeData::RotationXYZ(r) => model * r.to_matrix(),
                 _ => model,
             };
-            let is_lod = matches!(&entry.data, NodeData::Lod(_));
-            let children = entry.children.to_vec();
-            (local_model, is_lod, children)
-        };
-        // Update LOD level under mutable borrow
-        if is_lod {
+            if let NodeData::Lod(lod) = &entry.data {
+                let (_, _, trans) = local_model.to_scale_rotation_translation();
+                let distance = (trans - camera_pos).length();
+                let scaled = distance / lod.range_scale.max(1e-4);
+                let mut desired = lod.levels.len().saturating_sub(1);
+                for (i, level) in lod.levels.iter().enumerate() {
+                    if scaled <= level.max_distance {
+                        desired = i;
+                        break;
+                    }
+                }
+                if desired != lod.current_level {
+                    updates.push((node, scaled));
+                }
+            }
+            for &child in entry.children.iter().rev() {
+                stack.push((child, local_model));
+            }
+        }
+        for (node, scaled) in updates {
             if let Some(entry) = self.get_mut(node) {
                 if let NodeData::Lod(lod) = &mut entry.data {
-                    let (_, _, trans) = local_model.to_scale_rotation_translation();
-                    let distance = (trans - camera_pos).length();
-                    let scaled = distance / lod.range_scale.max(1e-4);
                     lod.select_level(scaled);
                 }
             }
         }
-        for child in children {
-            self.update_lod_recursive(child, camera_pos, local_model);
-        }
-        local_model
     }
 }
 

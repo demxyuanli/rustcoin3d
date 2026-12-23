@@ -131,6 +131,22 @@ pub enum AlphaMode {
 
 
 impl MaterialNode {
+    /// CAD matte plaster preset equivalent to OCCT `Graphic3d_NOM_PLASTER`:
+    /// diffuse light-gray, no metallic response, near-zero specular glossiness.
+    pub fn plaster() -> Self {
+        Self {
+            diffuse_color: Vec3::new(0.82, 0.82, 0.82),
+            ambient_color: Vec3::new(0.20, 0.20, 0.20),
+            specular_color: Vec3::new(0.02, 0.02, 0.02),
+            shininess: 1.0,
+            base_color: Vec3::new(0.82, 0.82, 0.82),
+            roughness: 0.95,
+            specular_factor: 0.03,
+            specular_color_factor: Vec3::ONE,
+            ..Default::default()
+        }
+    }
+
     pub fn from_diffuse(diffuse: Vec3) -> Self {
         Self {
             diffuse_color: diffuse,
@@ -139,7 +155,7 @@ impl MaterialNode {
             shininess: 32.0,
             base_color: diffuse,
             metallic: 0.0,
-            roughness: 0.5,
+            roughness: 0.85,
             albedo_texture: None,
             normal_texture: None,
             opacity: 1.0,
@@ -153,7 +169,7 @@ impl MaterialNode {
             anisotropic: 0.0,
             clearcoat_factor: 0.0,
             clearcoat_roughness: 0.0,
-            specular_factor: 1.0,
+            specular_factor: 0.4,
             specular_color_factor: Vec3::ONE,
             transmission_factor: 0.0,
             ior: 1.5,
@@ -182,7 +198,7 @@ impl Default for MaterialNode {
             shininess: 0.0,
             base_color: Vec3::new(0.8, 0.8, 0.8),
             metallic: 0.0,
-            roughness: 0.5,
+            roughness: 0.85,
             albedo_texture: None,
             normal_texture: None,
             opacity: 1.0,
@@ -196,7 +212,7 @@ impl Default for MaterialNode {
             anisotropic: 0.0,
             clearcoat_factor: 0.0,
             clearcoat_roughness: 0.0,
-            specular_factor: 1.0,
+            specular_factor: 0.4,
             specular_color_factor: Vec3::ONE,
             transmission_factor: 0.0,
             ior: 1.5,

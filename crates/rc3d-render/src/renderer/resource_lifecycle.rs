@@ -41,6 +41,7 @@ impl super::Renderer {
                                     normal: mv.normal,
                                     texcoord: mv.texcoord,
                                     tangent: mv.tangent,
+                                    color: [1.0; 4],
                                 })
                                 .collect();
                         let mesh_id = self.gpu.gpu_meshes.upload_mesh(

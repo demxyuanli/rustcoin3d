@@ -183,12 +183,19 @@ pub fn tick_particle_emitters(graph: &mut SceneGraph, time: f64) {
         }
     }
     for id in ids {
+        let needs_tick = match graph.get(id).map(|e| &e.data) {
+            Some(NodeData::PointCloud(pc)) => pc
+                .emitter
+                .as_ref()
+                .is_some_and(|emitter| emitter.simulate_on_cpu),
+            _ => false,
+        };
+        if !needs_tick {
+            continue;
+        }
         let Some(entry) = graph.get_mut(id) else { continue };
         let NodeData::PointCloud(pc) = &mut entry.data else { continue };
         let Some(ref mut emitter) = pc.emitter else { continue };
-        if !emitter.simulate_on_cpu {
-            continue;
-        }
         emitter.tick(&mut pc.particles, time);
         entry.dirty_flags |= crate::node_entry::dirty_flags::GEOMETRY;
     }

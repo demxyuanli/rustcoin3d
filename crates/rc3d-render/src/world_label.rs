@@ -316,13 +316,13 @@ pub fn resolve_label_height_world(
     h
 }
 
-struct LabelRaster {
-    data: Vec<u8>,
-    width: u32,
-    height: u32,
+pub(crate) struct LabelRaster {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
 }
 
-fn raster_label_mask(
+pub(crate) fn rasterize_label_mask(
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     font_name: &str,
@@ -462,9 +462,7 @@ pub fn draw_world_labels(
     screen_h: f32,
     depth_reversed_z: bool,
     camera_world: Vec3,
-    font_system: &mut FontSystem,
-    swash_cache: &mut SwashCache,
-    _label_attrs: glyphon::Attrs<'static>,
+    font: &mut crate::world_label_font::WorldLabelFont,
 ) {
     if labels.is_empty() {
         return;
@@ -478,15 +476,12 @@ pub fn draw_world_labels(
 
     let raster_px = 64.0_f32;
     for cmd in labels {
-        let Some(raster) = raster_label_mask(
-            font_system,
-            swash_cache,
+        let Some(raster) = font.rasterize_cached(
             &cmd.font_name,
             cmd.font_style,
             &cmd.string,
             raster_px,
-        )
-        else {
+        ) else {
             continue;
         };
         if raster.width == 0 || raster.height == 0 {

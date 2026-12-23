@@ -129,6 +129,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let no_panel = args.iter().skip(1).any(|arg| arg == "--no-panel");
     let adaptive_control = parse_adaptive_quality_mode(&args);
+    let aa_mode = parse_aa_mode(&args);
     let Some(path_arg) = args.iter().skip(1).find(|arg| !arg.starts_with("--")) else {
         eprintln!(
             "Usage: import_viewer <file.stl|file.obj|file.gltf|file.glb|file.fbx> [--high-contrast=on|off]"
@@ -187,10 +188,15 @@ fn main() {
         engine.load_scene(graph);
         engine.controller = ctrl;
         engine.world_mut().engines = Some(engines);
-        engine.set_display_mode(DisplayMode::Shaded);
+        engine.set_display_mode(DisplayMode::ShadedWithEdges);
         engine.set_adaptive_quality(adaptive_control);
         engine.continuous_redraw = true;
         if let Some(ref mut r) = engine.renderer {
+            match aa_mode {
+                "smaa" => r.set_ldr_smaa(true),
+                "off" => r.set_ldr_fxaa(false),
+                _ => {}
+            }
             r.hdr_post_processing = true;
         }
 
@@ -601,6 +607,19 @@ fn parse_high_contrast(args: &[String], path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("stl"))
         .unwrap_or(false)
+}
+
+fn parse_aa_mode(args: &[String]) -> &'static str {
+    for arg in args.iter().skip(1) {
+        if let Some(v) = arg.strip_prefix("--aa=") {
+            return match v {
+                "smaa" => "smaa",
+                "off" => "off",
+                _ => "fxaa",
+            };
+        }
+    }
+    "fxaa"
 }
 
 fn parse_adaptive_quality_mode(args: &[String]) -> AdaptiveControl {

@@ -135,6 +135,7 @@ pub(super) fn render_menu(
                             "volumetric_fog",
                         ),
                         ("feat.fxaa", ui_ctx.render_features.ldr_fxaa, "ldr_fxaa"),
+                        ("feat.smaa", ui_ctx.render_features.ldr_smaa, "ldr_smaa"),
                     ],
                 );
             });

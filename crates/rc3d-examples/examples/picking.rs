@@ -118,7 +118,9 @@ fn main() {
         }));
         engine.on_pick_hit = Some(Box::new(|graph, hit| {
             if let Some(tri) = hit.face_index {
-                let face = graph.face_id_from_triangle(hit.node, tri);
+                let face = hit
+                    .face_id
+                    .unwrap_or_else(|| graph.face_id_from_triangle(hit.node, tri));
                 let hues = [
                     [1.0, 0.35, 0.12, 1.0],
                     [0.2, 0.75, 1.0, 1.0],

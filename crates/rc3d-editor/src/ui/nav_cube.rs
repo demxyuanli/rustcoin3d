@@ -422,6 +422,7 @@ pub fn nav_cube_overlay() -> OverlayViewport {
             material_groups: FaceMaterialGroup::compact_from_triangle_slots(&tri_slots),
             materials,
             face_ids: Vec::new(),
+            ..Default::default()
         }),
     );
 

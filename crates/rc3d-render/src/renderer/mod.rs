@@ -118,6 +118,19 @@ pub struct Renderer {
     /// When true, edge overlay uses all triangle edges (wireframe) instead of feature edges.
     pub wireframe_overlay: bool,
     pub grid_enabled: bool,
+    /// Work-plane grid configuration (plane, kind, draw mode, colors).
+    pub grid_settings: crate::grid::GridSettings,
+    /// Draw the world-origin XYZ trihedron in the scene overlay.
+    pub show_origin_trihedron: bool,
+    /// World-space length of each origin trihedron axis.
+    pub origin_trihedron_size: f32,
+    /// Draw marker crosses at mesh vertex nodes (`MeshVS_DA_DisplayNodes`).
+    pub show_mesh_nodes: bool,
+    /// Force OCCT `Graphic3d_NOM_PLASTER`-style matte shading in PBR/Phong
+    /// (metallic 0, roughness 0.95, near-zero specular glossiness).
+    pub cad_plaster_shading: bool,
+    /// Per-frame marker geometry derived from mesh draw calls.
+    pub(crate) node_marker_lines: Vec<crate::vertex::LineVertex>,
     pub hud_enabled: bool,
     /// Pixel region used as the 3D film (egui central hole). Full surface when unset.
     pub scene_region: crate::viewport::ViewportRect,
@@ -127,9 +140,21 @@ pub struct Renderer {
     pub(crate) overlay_blit_rects: Vec<crate::viewport::ViewportRect>,
     /// Size of the color target for the pass currently being encoded.
     pub(crate) pass_target_size: (u32, u32),
+    /// True when the caller (Engine static-frame fast path) guarantees the
+    /// draw-call slice and camera are unchanged from the previous frame. Consumed
+    /// by the next render pass so culling/sorting caches are only reused on proof
+    /// of unchanged inputs.
+    pub scene_input_static: bool,
+    /// Cached CubeCamera probe descriptors keyed by (scene ptr, scene revision).
+    pub(crate) cube_camera_probe_key: (usize, u64),
+    pub(crate) cube_camera_probes: Vec<crate::cube_camera::ProbeDesc>,
     pub outline_width: f32,
     /// Selection/bbox outline color. Default: orange.
     pub outline_color: [f32; 4],
+    /// Additive fill tint strength on selected pixels (0 disables). Default 0.22.
+    pub selection_fill_opacity: f32,
+    /// Additive fill tint color for selected faces. Default: Mayo/OCCT sky blue (#80C8FF).
+    pub selection_fill_color: [f32; 4],
     /// Feature edge color (ShadedWithEdges / FlatWithEdge). Default: dark charcoal.
     pub feature_edge_color: [f32; 4],
     /// Feature / wireframe edge core width in pixels (0.5..=6.0). Default: 1.0.
@@ -956,13 +981,24 @@ impl Renderer {
             tier_wants_edges: true,
             wireframe_overlay: false,
             grid_enabled: false,
+            grid_settings: crate::grid::GridSettings::default(),
+            show_origin_trihedron: false,
+            origin_trihedron_size: 1.0,
+            show_mesh_nodes: false,
+            cad_plaster_shading: false,
+            node_marker_lines: Vec::new(),
             hud_enabled: true,
             scene_region: crate::viewport::ViewportRect::default(),
             overlay_pass: false,
             overlay_blit_rects: Vec::new(),
             pass_target_size: (1, 1),
+            scene_input_static: false,
+            cube_camera_probe_key: (0, u64::MAX),
+            cube_camera_probes: Vec::new(),
             outline_width: 1.0,
             outline_color: [1.0, 0.5, 0.0, 1.0], // orange
+            selection_fill_opacity: 0.22,
+            selection_fill_color: [0.502, 0.784, 1.0, 1.0],
             feature_edge_color: [0.06, 0.07, 0.09, 1.0], // CAD near-black boundary edges
             feature_edge_width: 1.0,
             wireframe_edge_color: [0.15, 0.25, 0.7, 1.0], // dark blue
@@ -1114,6 +1150,8 @@ impl Renderer {
                 selection_outline_targets: None,
                 ldr_shade_tex: None,
                 ldr_shade_view: None,
+                smaa_edge_tex: None,
+                smaa_edge_view: None,
                 ui_retain_tex: None,
                 ui_retain_view: None,
                 ui_retain_blit_bg: None,
@@ -1344,6 +1382,8 @@ impl Renderer {
             self.gpu.selection_outline_targets = None;
             self.gpu.ldr_shade_tex = None;
             self.gpu.ldr_shade_view = None;
+            self.gpu.smaa_edge_tex = None;
+            self.gpu.smaa_edge_view = None;
             self.gpu.ui_retain_tex = None;
             self.gpu.ui_retain_view = None;
             self.gpu.ui_retain_blit_bg = None;
@@ -1475,10 +1515,32 @@ impl Renderer {
         self.screen_space_selection_outline = enabled;
     }
 
+    /// Mark the draw-call list and camera as identical to the previous frame.
+    /// Consumed by the next frame scheduler to reuse culling/sort results.
+    pub fn set_scene_input_static(&mut self, value: bool) {
+        self.scene_input_static = value;
+    }
+
     pub fn set_ldr_fxaa(&mut self, enabled: bool) {
         self.enable_ldr_fxaa = enabled;
+        if enabled {
+            self.enable_ldr_smaa = false;
+        }
         self.gpu.ldr_shade_tex = None;
         self.gpu.ldr_shade_view = None;
+    }
+
+    /// Enable SMAA (two-pass edge detection + morphological blend) for the
+    /// LDR film path; mutually exclusive with FXAA.
+    pub fn set_ldr_smaa(&mut self, enabled: bool) {
+        self.enable_ldr_smaa = enabled;
+        if enabled {
+            self.enable_ldr_fxaa = false;
+        }
+        self.gpu.ldr_shade_tex = None;
+        self.gpu.ldr_shade_view = None;
+        self.gpu.smaa_edge_tex = None;
+        self.gpu.smaa_edge_view = None;
     }
 
     /// Batch-apply render settings (HOOPS HPS::RenderingMode style).
@@ -1490,7 +1552,8 @@ impl Renderer {
         self.enable_color_grading = settings.post_effect.color_grading;
         self.enable_dof = settings.post_effect.dof;
         self.enable_volumetric_fog = settings.post_effect.volumetric_fog;
-        self.enable_ldr_fxaa = settings.post_effect.ldr_fxaa;
+        self.enable_ldr_smaa = settings.post_effect.ldr_smaa;
+        self.enable_ldr_fxaa = settings.post_effect.ldr_fxaa && !self.enable_ldr_smaa;
         self.enable_cluster_lights = settings.lighting.cluster_lights;
         self.enable_omni_shadows = settings.lighting.omni_shadows;
         self.set_ibl_preset(settings.lighting.ibl_preset);
@@ -1501,6 +1564,8 @@ impl Renderer {
         self.hud_enabled = settings.display.hud_enabled;
         self.outline_width = settings.display.outline_width;
         self.outline_color = settings.display.outline_color;
+        self.selection_fill_opacity = settings.display.selection_fill_opacity.clamp(0.0, 1.0);
+        self.selection_fill_color = settings.display.selection_fill_color;
         self.feature_edge_color = settings.display.feature_edge_color;
         self.feature_edge_width = settings.display.feature_edge_width.clamp(0.5, 6.0);
         self.xray_mode = settings.display.xray_mode;
@@ -1515,9 +1580,11 @@ impl Renderer {
         } else {
             self.ensure_post_fx_targets();
         }
-        if !self.enable_ldr_fxaa {
+        if !self.enable_ldr_fxaa && !self.enable_ldr_smaa {
             self.gpu.ldr_shade_tex = None;
             self.gpu.ldr_shade_view = None;
+            self.gpu.smaa_edge_tex = None;
+            self.gpu.smaa_edge_view = None;
         }
         // Performance settings
         self.set_parallel_traversal(settings.performance.parallel_traversal);
@@ -1590,6 +1657,16 @@ impl Renderer {
     /// RGBA for mesh outline pass and selection edge/bbox lines. Default: orange [1.0, 0.5, 0.0, 1.0].
     pub fn set_outline_color(&mut self, rgba: [f32; 4]) {
         self.outline_color = rgba;
+    }
+
+    /// Additive selection fill tint strength (matches OCCT selected-face fill highlight).
+    pub fn set_selection_fill_opacity(&mut self, opacity: f32) {
+        self.selection_fill_opacity = opacity.clamp(0.0, 1.0);
+    }
+
+    /// Additive fill tint color for selected faces (occluded pixels excluded).
+    pub fn set_selection_fill_color(&mut self, rgba: [f32; 4]) {
+        self.selection_fill_color = rgba;
     }
 
     /// RGBA for feature (crease) edges in ShadedWithEdges / FlatWithEdge modes. Default: dark charcoal.
@@ -1675,6 +1752,29 @@ impl Renderer {
 
     pub fn set_grid_enabled(&mut self, enabled: bool) {
         self.grid_enabled = enabled;
+    }
+
+    pub fn set_grid_settings(&mut self, settings: crate::grid::GridSettings) {
+        self.grid_settings = settings;
+    }
+
+    pub fn set_show_origin_trihedron(&mut self, enabled: bool) {
+        self.show_origin_trihedron = enabled;
+    }
+
+    pub fn set_origin_trihedron_size(&mut self, size: f32) {
+        self.origin_trihedron_size = size.max(1e-3);
+    }
+
+    pub fn set_show_mesh_nodes(&mut self, enabled: bool) {
+        self.show_mesh_nodes = enabled;
+        if !enabled {
+            self.node_marker_lines.clear();
+        }
+    }
+
+    pub fn set_cad_plaster_shading(&mut self, enabled: bool) {
+        self.cad_plaster_shading = enabled;
     }
 
     pub fn set_hud_enabled(&mut self, enabled: bool) {

@@ -6,6 +6,7 @@ pub mod field_access;
 pub mod field_graph;
 pub mod particle;
 pub mod element;
+pub mod geometry_view;
 pub mod get_bounding_box;
 pub mod light_subsystem;
 pub mod node_data;
@@ -26,6 +27,7 @@ pub use field_access::{field_as_bool, field_as_f32, field_as_i32, read_node_fiel
 pub use field_graph::{FieldGraph, FieldRef};
 pub use particle::{tick_particle_emitters, Particle, ParticleEmitter};
 pub use element::*;
+pub use geometry_view::{resolve_face_set_from_spec, ResolvedFaceSet};
 pub use get_bounding_box::GetBoundingBoxAction;
 pub use light_subsystem::LightSubsystem;
 pub use node_data::*;

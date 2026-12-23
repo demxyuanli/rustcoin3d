@@ -29,7 +29,7 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VsOut {
     );
     out.offset1 = vec4<f32>(
         out.uv.x + texel.x, out.uv.y,  // right
-        out.uv.y + texel.x, out.uv.y + texel.y, // bottom
+        out.uv.x, out.uv.y + texel.y,  // bottom
     );
     out.offset2 = vec4<f32>(
         texel.x, texel.y, 0.0, 0.0,         // unused, padded
@@ -56,8 +56,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let d_right = abs(center - right);
     let d_bottom = abs(center - bottom);
 
-    let edge_h = step(0.02, max(d_left, d_right));
-    let edge_v = step(0.02, max(d_top, d_bottom));
+    let edge_h = step(0.03, max(d_left, d_right));
+    let edge_v = step(0.03, max(d_top, d_bottom));
     let edge = max(edge_h, edge_v);
 
     return vec4<f32>(edge, 0.0, 0.0, 1.0);

@@ -79,6 +79,7 @@ impl<F: FnOnce(&mut Engine)> ApplicationHandler for ExampleApp<F> {
                     let opts = EventRouteOpts {
                         pick_on_click: engine.on_pick.is_some()
                             || engine.on_pick_hit.is_some(),
+                        pick_on_move: false,
                         ..EventRouteOpts::default()
                     };
                     let routed = engine.handle_window_event(&event, opts);

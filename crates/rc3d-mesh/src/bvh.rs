@@ -37,6 +37,9 @@ struct BvhNode {
 #[derive(Clone, Debug)]
 pub struct Bvh {
     nodes: Vec<BvhNode>,
+    /// Index of the root node in `nodes`. Post-order construction places the
+    /// root last, so traversal must start here rather than at index 0.
+    root: u32,
     /// Permutation: triangle indices in build order for leaves.
     tri_order: Vec<u32>,
     triangles: Vec<BvhTriangle>,
@@ -68,16 +71,19 @@ impl Bvh {
         if triangles.is_empty() {
             return Self {
                 nodes: Vec::new(),
+                root: 0,
                 tri_order: Vec::new(),
                 triangles: Vec::new(),
             };
         }
         let n = triangles.len();
         let mut tri_order: Vec<u32> = (0..n as u32).collect();
+        let centroids: Vec<Vec3> = triangles.iter().map(triangle_centroid).collect();
         let mut nodes = Vec::new();
-        Self::build_recursive(
+        let root = Self::build_recursive(
             &mut triangles,
             &mut tri_order,
+            &centroids,
             &mut nodes,
             0..n,
             0,
@@ -86,6 +92,7 @@ impl Bvh {
         );
         Self {
             nodes,
+            root,
             tri_order,
             triangles,
         }
@@ -109,7 +116,7 @@ impl Bvh {
         let mut best_id = 0u32;
         let mut best_bary = Vec3::ZERO;
         let mut best_n = Vec3::Y;
-        self.intersect_ray_node(0, origin, dir, t_min, &mut best_t, &mut best_id, &mut best_bary, &mut best_n);
+        self.intersect_ray_node(self.root as usize, origin, dir, t_min, &mut best_t, &mut best_id, &mut best_bary, &mut best_n);
         if best_t < f32::MAX {
             Some(BvhRayHit {
                 t: best_t,
@@ -199,7 +206,7 @@ impl Bvh {
             return Vec::new();
         }
         let mut out = Vec::new();
-        self.frustum_node(0, clip_planes, &mut out);
+        self.frustum_node(self.root as usize, clip_planes, &mut out);
         out
     }
 
@@ -224,6 +231,7 @@ impl Bvh {
     fn build_recursive(
         triangles: &mut [BvhTriangle],
         tri_order: &mut [u32],
+        centroids: &[Vec3],
         nodes: &mut Vec<BvhNode>,
         range: std::ops::Range<usize>,
         depth: u32,
@@ -246,15 +254,16 @@ impl Bvh {
 
         let axis = longest_axis(&bounds);
         let mid = range.start + count / 2;
-        tri_order[range.start..range.end].sort_by(|&a, &b| {
-            let ca = triangle_centroid(&triangles[a as usize])[axis];
-            let cb = triangle_centroid(&triangles[b as usize])[axis];
-            ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+        tri_order[range.start..range.end].select_nth_unstable_by(mid - range.start, |&a, &b| {
+            centroids[a as usize][axis]
+                .partial_cmp(&centroids[b as usize][axis])
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
 
         let left_child = Self::build_recursive(
             triangles,
             tri_order,
+            centroids,
             nodes,
             range.start..mid,
             depth + 1,
@@ -264,6 +273,7 @@ impl Bvh {
         let right_child = Self::build_recursive(
             triangles,
             tri_order,
+            centroids,
             nodes,
             mid..range.end,
             depth + 1,

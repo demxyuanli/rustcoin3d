@@ -1,14 +1,12 @@
+mod mesh_pick;
+
 use rc3d_core::math::{Mat4, Vec3};
 use rc3d_core::NodeId;
-use rc3d_mesh::{Bvh, BvhTriangle};
 use rc3d_scene::{
     scene_traverse, ChildPolicy, NodeData, NodeEntry, SceneGraph, SceneVisitor, TraversalMatrices,
 };
 
-use crate::{MaterialElement, State};
-
-/// Use BVH ray cast when fan triangle count reaches this threshold.
-const IFS_BVH_TRIANGLE_THRESHOLD: usize = 4096;
+use crate::State;
 
 #[derive(Clone, Debug)]
 pub struct Ray {
@@ -99,7 +97,11 @@ pub struct PickHit {
     pub point: Vec3,
     pub normal: Vec3,
     pub distance: f32,
+    /// Geometry-local triangle/primitive face index (for `PickMode::Face`/`Edge`).
     pub face_index: Option<u32>,
+    /// CAD face id resolved from `GeometrySpec.parts` (or legacy `face_ids`),
+    /// carried directly on the hit so callers do not repeat the mapping.
+    pub face_id: Option<u32>,
     pub edge_index: Option<u32>,
     /// Barycentric coordinates for triangle hits (when available).
     pub barycentric: Option<[f32; 3]>,
@@ -169,6 +171,10 @@ pub struct RayPickAction {
     pub pick_vp: Option<(Mat4, Mat4)>,
     /// Stack tracking current pickability.
     pickable_stack: Vec<bool>,
+    /// NodeId of the active `Coordinate3` node per Separator scope. Coordinates
+    /// are resolved from the scene graph at pick time instead of being cloned
+    /// into `State`, avoiding a full vertex-buffer copy per traversal.
+    coordinate_stack: Vec<Option<NodeId>>,
 }
 
 impl RayPickAction {
@@ -182,6 +188,7 @@ impl RayPickAction {
             cursor_pos: None,
             pick_vp: None,
             pickable_stack: vec![true],
+            coordinate_stack: vec![None],
         }
     }
 
@@ -195,6 +202,7 @@ impl RayPickAction {
             cursor_pos: None,
             pick_vp: None,
             pickable_stack: vec![true],
+            coordinate_stack: vec![None],
         }
     }
 
@@ -224,10 +232,15 @@ impl TraversalMatrices for RayPickAction {
 impl SceneVisitor for RayPickAction {
     fn enter_separator(&mut self) {
         self.state.push_all();
+        let top = self.coordinate_stack.last().copied().flatten();
+        self.coordinate_stack.push(top);
     }
 
     fn leave_separator(&mut self) {
         self.state.pop_all();
+        if self.coordinate_stack.len() > 1 {
+            self.coordinate_stack.pop();
+        }
     }
 
     fn visit_node(
@@ -255,58 +268,14 @@ impl SceneVisitor for RayPickAction {
                 self.state.set_projection_matrix(cam.projection_matrix());
                 ChildPolicy::Skip
             }
-            NodeData::Coordinate3(coord) => {
-                self.state.set_coordinate(coord.point.clone());
+            NodeData::Coordinate3(_) => {
+                if let Some(top) = self.coordinate_stack.last_mut() {
+                    *top = Some(node);
+                }
                 ChildPolicy::Recurse
             }
-            NodeData::TextureCoordinate2(tex) => {
-                self.state.set_texture_coordinate2(tex.point.clone());
-                ChildPolicy::Recurse
-            }
-            NodeData::Normal(norm) => {
-                self.state.set_normal(norm.vector.clone());
-                ChildPolicy::Recurse
-            }
-            NodeData::Material(mat) => {
-                self.state.set_material(MaterialElement {
-                    diffuse: mat.diffuse_color,
-                    ambient: mat.ambient_color,
-                    specular: mat.specular_color,
-                    shininess: mat.shininess,
-                    base_color: mat.base_color,
-                    metallic: mat.metallic,
-                    roughness: mat.roughness,
-                    albedo_texture: mat.albedo_texture.clone(),
-                    normal_texture: mat.normal_texture.clone(),
-                    opacity: mat.opacity,
-                    emissive_color: mat.emissive_color,
-                    emissive_texture: mat.emissive_texture.clone(),
-                    metallic_roughness_texture: mat.metallic_roughness_texture.clone(),
-                    occlusion_texture: mat.occlusion_texture.clone(),
-                    alpha_mode: mat.alpha_mode,
-                    alpha_cutoff: mat.alpha_cutoff,
-                    double_sided: mat.double_sided,
-                    anisotropic: mat.anisotropic,
-                    clearcoat_factor: mat.clearcoat_factor,
-                    clearcoat_roughness: mat.clearcoat_roughness,
-                    specular_factor: mat.specular_factor,
-                    specular_color_factor: mat.specular_color_factor,
-                    transmission_factor: mat.transmission_factor,
-                    ior: mat.ior,
-                    sheen_color: mat.sheen_color,
-                    sheen_roughness: mat.sheen_roughness,
-                    iridescence_factor: mat.iridescence_factor,
-                    iridescence_ior: mat.iridescence_ior,
-                    iridescence_thickness_min: mat.iridescence_thickness_min,
-                    iridescence_thickness_max: mat.iridescence_thickness_max,
-                    toon_steps: mat.toon_steps,
-                    visualize_normals: mat.visualize_normals,
-                    visualize_depth: mat.visualize_depth,
-                    custom_wgsl: mat.custom_wgsl.clone(),
-                    custom_uniforms: mat.custom_uniforms,
-                });
-                ChildPolicy::Recurse
-            }
+            NodeData::TextureCoordinate2(_) | NodeData::Normal(_) => ChildPolicy::Recurse,
+            NodeData::Material(_) => ChildPolicy::Recurse,
             NodeData::DirectionalLight(_)
             | NodeData::PointLight(_)
             | NodeData::SpotLight(_)
@@ -316,12 +285,12 @@ impl SceneVisitor for RayPickAction {
             | NodeData::Sprite(_) => ChildPolicy::Skip,
             NodeData::Triangle(_) => {
                 if self.is_pickable() {
-                    let coord = self.state.coordinate();
-                    if coord.points.len() >= 3 {
-                        let model = self.state.model_matrix();
-                        let v0 = model.transform_point3(coord.points[0]);
-                        let v1 = model.transform_point3(coord.points[1]);
-                        let v2 = model.transform_point3(coord.points[2]);
+                    if let Some(points) = self.coordinate_points(graph) {
+                        if points.len() >= 3 {
+                            let model = self.state.model_matrix();
+                            let v0 = model.transform_point3(points[0]);
+                            let v1 = model.transform_point3(points[1]);
+                            let v2 = model.transform_point3(points[2]);
                         if let Some((t, bary)) = self.ray.intersect_triangle(v0, v1, v2) {
                             let point = self.ray.origin + self.ray.direction * t;
                             let c = (v1 - v0).cross(v2 - v0);
@@ -338,9 +307,11 @@ impl SceneVisitor for RayPickAction {
                                 normal,
                                 distance: t,
                                 face_index,
+                                face_id: face_index.map(|_| 0),
                                 edge_index,
                                 barycentric: Some(bary.to_array()),
                             });
+                        }
                         }
                     }
                 }
@@ -367,7 +338,12 @@ impl SceneVisitor for RayPickAction {
                 ChildPolicy::Skip
             }
             NodeData::IndexedFaceSet(ifs) => {
-                self.pick_indexed_face_set(node, &ifs.coord_index);
+                if let Some(spec) = &ifs.geometry_spec {
+                    self.pick_geometry_spec(node, spec);
+                } else {
+                    let points = self.coordinate_points(graph).unwrap_or(&[]);
+                    self.pick_indexed_face_set(node, ifs, &ifs.coord_index, points);
+                }
                 ChildPolicy::Skip
             }
             NodeData::BatchedMesh(batch) => {
@@ -380,6 +356,22 @@ impl SceneVisitor for RayPickAction {
 }
 
 impl RayPickAction {
+    /// Resolve the active `Coordinate3` node for the current scope.
+    fn active_coordinate(&self) -> Option<NodeId> {
+        self.coordinate_stack.last().copied().flatten()
+    }
+
+    /// Borrow the active coordinate points directly from the scene graph.
+    /// The returned slice borrows only `graph`, never `self`, so pickers can
+    /// keep mutating hit state while reading vertex positions.
+    fn coordinate_points<'a>(&self, graph: &'a SceneGraph) -> Option<&'a [Vec3]> {
+        let id = self.active_coordinate()?;
+        match &graph.get(id)?.data {
+            NodeData::Coordinate3(coord) => Some(coord.point.as_slice()),
+            _ => None,
+        }
+    }
+
     fn pick_cube(&mut self, node: NodeId, w: f32, h: f32, d: f32) {
         if !self.is_pickable() { return; }
         let model = self.state.model_matrix();
@@ -467,7 +459,7 @@ impl RayPickAction {
             tri_idx += 1;
         }
         if let Some((point, normal, tri_idx, bary)) = best_hit {
-            self.push_hit(node, point, normal, best_t, tri_idx, &bary);
+            self.push_hit_with_face_id(node, point, normal, best_t, tri_idx, Some(tri_idx / 2), &bary);
         }
     }
 
@@ -490,109 +482,6 @@ impl RayPickAction {
         }
     }
 
-    fn pick_indexed_face_set(&mut self, node: NodeId, coord_index: &[i32]) {
-        if !self.is_pickable() { return; }
-        let coord = self.state.coordinate();
-        if coord.points.is_empty() {
-            return;
-        }
-        let model = self.state.model_matrix();
-        let tris = collect_ifs_world_triangles(coord, coord_index, model);
-        if tris.len() >= IFS_BVH_TRIANGLE_THRESHOLD {
-            let bvh = Bvh::from_triangles(tris);
-            if let Some(h) = bvh.intersect_ray(self.ray.origin, self.ray.direction, 0.001) {
-                let point = self.ray.origin + self.ray.direction * h.t;
-                self.push_hit(node, point, h.normal, h.t, h.tri_id, &h.bary);
-            }
-            return;
-        }
-        let mut face_points = Vec::new();
-        let mut tri_idx = 0u32;
-        let mut best_t = f32::MAX;
-        let mut best_hit: Option<(Vec3, Vec3, u32, Vec3)> = None;
-        for &idx in coord_index {
-            if idx < 0 {
-                if face_points.len() >= 3 {
-                    let v0 = model.transform_point3(coord.points[face_points[0]]);
-                    for j in 1..face_points.len() - 1 {
-                        let v1 = model.transform_point3(coord.points[face_points[j]]);
-                        let v2 = model.transform_point3(coord.points[face_points[j + 1]]);
-                        if let Some((t, bary)) = self.ray.intersect_triangle(v0, v1, v2) {
-                            if t > 0.001 && t < best_t {
-                                best_t = t;
-                                let point = self.ray.origin + self.ray.direction * t;
-                                let c = (v1 - v0).cross(v2 - v0);
-                                let normal = rc3d_core::utils::math::safe_normalize(c, Vec3::Y);
-                                best_hit = Some((point, normal, tri_idx, bary));
-                            }
-                        }
-                        tri_idx += 1;
-                    }
-                }
-                face_points.clear();
-            } else {
-                if (idx as usize) < coord.points.len() {
-                    face_points.push(idx as usize);
-                }
-            }
-        }
-        if let Some((point, normal, tri_idx, bary)) = best_hit {
-            self.push_hit(node, point, normal, best_t, tri_idx, &bary);
-        }
-    }
-
-    fn pick_batched_mesh(&mut self, node: NodeId, batch: &rc3d_scene::node_data::BatchedMeshNode) {
-        if !self.is_pickable() {
-            return;
-        }
-        let parent = self.state.model_matrix();
-        let mut best_t = f32::MAX;
-        let mut best_hit: Option<(Vec3, Vec3, u32, Vec3)> = None;
-        let mut tri_idx = 0u32;
-        for inst in &batch.instances {
-            if !inst.visible {
-                continue;
-            }
-            let Some(geo) = batch.geometries.get(inst.geometry as usize) else {
-                continue;
-            };
-            let model = parent * Mat4::from_cols_array_2d(&inst.transform);
-            let start = geo.index_first as usize;
-            let end = (start + geo.index_count as usize).min(batch.indices.len());
-            let slice = &batch.indices[start..end];
-            for tri in slice.chunks_exact(3) {
-                let Some(p0) = batch.positions.get(tri[0] as usize) else {
-                    tri_idx += 1;
-                    continue;
-                };
-                let Some(p1) = batch.positions.get(tri[1] as usize) else {
-                    tri_idx += 1;
-                    continue;
-                };
-                let Some(p2) = batch.positions.get(tri[2] as usize) else {
-                    tri_idx += 1;
-                    continue;
-                };
-                let v0 = model.transform_point3(Vec3::from_array(*p0));
-                let v1 = model.transform_point3(Vec3::from_array(*p1));
-                let v2 = model.transform_point3(Vec3::from_array(*p2));
-                if let Some((t, bary)) = self.ray.intersect_triangle(v0, v1, v2) {
-                    if t > 0.001 && t < best_t {
-                        best_t = t;
-                        let point = self.ray.origin + self.ray.direction * t;
-                        let c = (v1 - v0).cross(v2 - v0);
-                        let normal = rc3d_core::utils::math::safe_normalize(c, Vec3::Y);
-                        best_hit = Some((point, normal, tri_idx, bary));
-                    }
-                }
-                tri_idx += 1;
-            }
-        }
-        if let Some((point, normal, tri_idx, bary)) = best_hit {
-            self.push_hit(node, point, normal, best_t, tri_idx, &bary);
-        }
-    }
-
     fn push_hit(
         &mut self,
         node: NodeId,
@@ -600,6 +489,19 @@ impl RayPickAction {
         normal: Vec3,
         distance: f32,
         tri_idx: u32,
+        bary: &Vec3,
+    ) {
+        self.push_hit_with_face_id(node, point, normal, distance, tri_idx, Some(tri_idx), bary);
+    }
+
+    pub(super) fn push_hit_with_face_id(
+        &mut self,
+        node: NodeId,
+        point: Vec3,
+        normal: Vec3,
+        distance: f32,
+        tri_idx: u32,
+        face_id: Option<u32>,
         bary: &Vec3,
     ) {
         let face_index = if self.mode != PickMode::Node {
@@ -618,6 +520,7 @@ impl RayPickAction {
             normal,
             distance,
             face_index,
+            face_id,
             edge_index,
             barycentric: Some([bary.x, bary.y, bary.z]),
         });
@@ -805,38 +708,6 @@ impl RayPickAction {
     }
 }
 
-fn collect_ifs_world_triangles(
-    coord: &crate::element::CoordinateElement,
-    coord_index: &[i32],
-    model: Mat4,
-) -> Vec<BvhTriangle> {
-    let mut out = Vec::new();
-    let mut face_points = Vec::new();
-    let mut tri_idx = 0u32;
-    for &idx in coord_index {
-        if idx < 0 {
-            if face_points.len() >= 3 {
-                let v0 = model.transform_point3(coord.points[face_points[0]]);
-                for j in 1..face_points.len() - 1 {
-                    let v1 = model.transform_point3(coord.points[face_points[j]]);
-                    let v2 = model.transform_point3(coord.points[face_points[j + 1]]);
-                    out.push(BvhTriangle {
-                        vertices: [v0, v1, v2],
-                        id: tri_idx,
-                    });
-                    tri_idx += 1;
-                }
-            }
-            face_points.clear();
-        } else {
-            if (idx as usize) < coord.points.len() {
-                face_points.push(idx as usize);
-            }
-        }
-    }
-    out
-}
-
 /// Given barycentric coords (w0, w1, w2), return which edge is closest (0, 1, or 2).
 fn closest_edge_from_bary(bary: &Vec3) -> u32 {
     let weights = [bary.x, bary.y, bary.z];
@@ -857,4 +728,27 @@ impl crate::Action for RayPickAction {
         scene_traverse(self, graph, root);
         self.hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
     }
+}
+
+/// Headless ray pick against a scene graph without a window or renderer.
+///
+/// Returns all hits sorted front-to-back. Each [`PickHit`] carries both the
+/// geometry-local `face_index` and the resolved CAD `face_id` (from
+/// `GeometrySpec.parts`, legacy `face_ids`, or primitive face grouping).
+pub fn pick_ray(graph: &SceneGraph, ray: Ray, mode: PickMode) -> Vec<PickHit> {
+    let mut action = RayPickAction::with_mode(ray, mode);
+    for &root in graph.roots() {
+        crate::Action::apply(&mut action, graph, root);
+    }
+    action.hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    action.hits
+}
+
+/// Headless nearest-hit ray pick (convenience wrapper over [`pick_ray`]).
+pub fn pick_ray_nearest(
+    graph: &SceneGraph,
+    ray: Ray,
+    mode: PickMode,
+) -> Option<PickHit> {
+    pick_ray(graph, ray, mode).into_iter().next()
 }

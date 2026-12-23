@@ -7,6 +7,7 @@ mod format;
 mod geometry;
 mod label;
 mod measurement;
+mod nodal_color;
 mod pmi;
 mod point;
 mod resolve;
@@ -16,6 +17,7 @@ pub use format::*;
 pub use geometry::*;
 pub use label::*;
 pub use measurement::*;
+pub use nodal_color::{NodalColorMap, NodalColorPrsBuilder};
 pub use pmi::{
     apply_pmi_document, apply_pmi_to_set, bind_scene_pmi, find_pmi, pmi_for_node,
     resolve_pmi_bindings, PmiDocument,

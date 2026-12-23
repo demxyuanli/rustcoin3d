@@ -47,8 +47,10 @@ struct BlurParams {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct OverlayParams {
     edge_strength: f32,
-    // WGSL `vec3` _pad is 16-aligned, so OverlayParams is 32B.
-    _pad: [f32; 7],
+    fill_strength: f32,
+    _pad0: [f32; 2],
+    fill_color: [f32; 3],
+    _pad1: f32,
 }
 
 pub struct SelectionOutlinePipelines {
@@ -582,7 +584,14 @@ pub(crate) fn encode_selection_outline_pass(
         0,
         bytemuck::bytes_of(&OverlayParams {
             edge_strength: EDGE_STRENGTH,
-            _pad: [0.0; 7],
+            fill_strength: ctx.selection_fill_opacity.max(0.0),
+            _pad0: [0.0; 2],
+            fill_color: [
+                ctx.selection_fill_color[0],
+                ctx.selection_fill_color[1],
+                ctx.selection_fill_color[2],
+            ],
+            _pad1: 0.0,
         }),
     );
 

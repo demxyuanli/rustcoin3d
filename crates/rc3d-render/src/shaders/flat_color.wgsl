@@ -14,11 +14,13 @@ struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) texcoord: vec2<f32>,
+    @location(4) color: vec4<f32>,
 }
 
 struct VertexOutput {
     @builtin(position) pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
 }
 
 struct LineVertexInput {
@@ -43,6 +45,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.pos = u.mvp * vec4<f32>(in.position, 1.0);
     out.world_pos = world_pos.xyz;
+    out.color = in.color;
     return out;
 }
 
@@ -59,7 +62,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    return u.color;
+    return vec4<f32>(u.color.rgb * in.color.rgb, u.color.a * in.color.a);
 }
 
 // ── Line vertex: no world_pos needed ──

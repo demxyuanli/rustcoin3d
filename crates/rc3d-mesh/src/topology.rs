@@ -64,6 +64,21 @@ fn quantize(v: Vec3) -> [i64; 3] {
     ]
 }
 
+/// Interior angle (radians) of triangle `p` at corner `k`.
+fn corner_angle(p: [Vec3; 3], k: usize) -> f32 {
+    let a = p[k];
+    let b = p[(k + 1) % 3];
+    let c = p[(k + 2) % 3];
+    let ab = b - a;
+    let ac = c - a;
+    let lab = ab.length();
+    let lac = ac.length();
+    if lab < 1e-12 || lac < 1e-12 {
+        return 0.0;
+    }
+    (ab.dot(ac) / (lab * lac)).clamp(-1.0, 1.0).acos()
+}
+
 impl TriangleMesh {
     /// Build from a triangle soup (flat position array, 3 per triangle).
     /// Vertices at the same position are deduplicated so edges are shared.
@@ -208,10 +223,22 @@ impl TriangleMesh {
         }
     }
 
-    fn build_topology(&mut self) {
+    pub(crate) fn build_topology(&mut self) {
         self.edge_map.clear();
         self.edges.clear();
         self.faces.clear();
+
+        // Topology is shared by spatial position, not by raw vertex index.
+        // UV seams and flat-shaded triangle lists duplicate positions per corner;
+        // without spatial welding those seams would look like open boundaries
+        // and every triangulation edge would be reported as a feature edge.
+        let mut weld_map: HashMap<[i64; 3], u32> = HashMap::with_capacity(self.positions.len());
+        let mut weld_ids: Vec<u32> = Vec::with_capacity(self.positions.len());
+        for (i, p) in self.positions.iter().enumerate() {
+            let key = quantize(*p);
+            let canonical = *weld_map.entry(key).or_insert(i as u32);
+            weld_ids.push(canonical);
+        }
 
         let tri_count = self.tri_indices.len() / 3;
         for fi in 0..tri_count {
@@ -223,24 +250,27 @@ impl TriangleMesh {
             let mut adj = [None, None, None];
 
             for i in 0..3 {
-                let ek = EdgeKey::new(verts[i], verts[(i + 1) % 3]);
+                let va = verts[i];
+                let vb = verts[(i + 1) % 3];
+                let wa = weld_ids[va as usize];
+                let wb = weld_ids[vb as usize];
+                let ek = EdgeKey::new(wa, wb);
                 let eid = match self.edge_map.get(&ek) {
                     Some(&id) => {
                         // Second face sharing this edge
-                        let _ev = ek.vertices();
                         adj[i] = self.edges[id.0 as usize].faces[0];
                         self.edges[id.0 as usize].faces[1] = Some(FaceId(fi as u32));
                         id
                     }
                     None => {
-                    let id = EdgeId(self.edges.len() as u32);
-                    self.edges.push(Edge {
-                        vertices: [ek.vertices().0, ek.vertices().1],
-                        faces: [Some(FaceId(fi as u32)), None],
-                    });
-                    self.edge_map.insert(ek, id);
-                    id
-                }
+                        let id = EdgeId(self.edges.len() as u32);
+                        self.edges.push(Edge {
+                            vertices: [va, vb],
+                            faces: [Some(FaceId(fi as u32)), None],
+                        });
+                        self.edge_map.insert(ek, id);
+                        id
+                    }
                 };
                 edge_ids[i] = eid;
             }
@@ -254,7 +284,7 @@ impl TriangleMesh {
         }
     }
 
-    fn compute_face_normals(&mut self) {
+    pub(crate) fn compute_face_normals(&mut self) {
         for fi in 0..self.faces.len() {
             let v = self.faces[fi].vertices;
             let p0 = self.positions[v[0] as usize];
@@ -266,20 +296,21 @@ impl TriangleMesh {
         }
     }
 
-    fn compute_vertex_normals(&mut self) {
+    pub(crate) fn compute_vertex_normals(&mut self) {
         for n in &mut self.normals {
             *n = Vec3::ZERO;
         }
         for fi in 0..self.faces.len() {
             let f = &self.faces[fi];
-            let p0 = self.positions[f.vertices[0] as usize];
-            let p1 = self.positions[f.vertices[1] as usize];
-            let p2 = self.positions[f.vertices[2] as usize];
-            let area = (p1 - p0).cross(p2 - p0).length();
-            if area > 1e-20 {
-                let weighted = f.normal * area;
-                for &v in &f.vertices {
-                    self.normals[v as usize] += weighted;
+            let p = [
+                self.positions[f.vertices[0] as usize],
+                self.positions[f.vertices[1] as usize],
+                self.positions[f.vertices[2] as usize],
+            ];
+            if (p[1] - p[0]).cross(p[2] - p[0]).length_squared() > 1e-40 {
+                for k in 0..3 {
+                    let angle = corner_angle(p, k);
+                    self.normals[f.vertices[k] as usize] += f.normal * angle;
                 }
             }
         }
@@ -427,7 +458,12 @@ impl TriangleMesh {
     }
 
     /// Default crease angle (degrees) for [`Self::edge_line_positions_feature`]: technical overlays.
-    pub const DEFAULT_FEATURE_EDGE_CREASE_DEG: f32 = 12.0;
+    /// 30 degrees keeps smooth tessellated cylinders/spheres free of spurious mesh edges
+    /// while still marking real 90-degree CAD rims and corners.
+    pub const DEFAULT_FEATURE_EDGE_CREASE_DEG: f32 = 30.0;
+
+    /// Default smoothing crease angle (degrees) used when splitting vertex normals.
+    pub const DEFAULT_NORMAL_CREASE_DEG: f32 = 45.0;
 
     /// Boundary + crease edges for static visualization (`ShadedWithEdges`), not full triangulation.
     ///
@@ -513,12 +549,98 @@ impl TriangleMesh {
         self.tangents = Vec::with_capacity(vcount);
         for i in 0..vcount {
             let n = self.normals.get(i).copied().unwrap_or(Vec3::Y);
+            let n = if n.length_squared().is_finite() && n.length_squared() > 1e-20 {
+                n.normalize()
+            } else {
+                Vec3::Y
+            };
             let t = tan1[i];
             // Gram-Schmidt orthogonalize
-            let tangent = (t - n * n.dot(t)).normalize();
+            let ortho = t - n * n.dot(t);
+            let tangent = if ortho.length_squared().is_finite() && ortho.length_squared() > 1e-20 {
+                ortho.normalize()
+            } else {
+                // No usable UV gradient (for example STL meshes without texcoords):
+                // pick any unit tangent orthogonal to the normal so buffers stay finite.
+                let ref_axis = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                n.cross(ref_axis).normalize()
+            };
             let handedness = if n.cross(t).dot(tan2[i]) < 0.0 { -1.0 } else { 1.0 };
-            self.tangents.push([tangent.x, tangent.y, tangent.z, handedness]);
+            self.tangents
+                .push([tangent.x, tangent.y, tangent.z, handedness]);
         }
+    }
+
+    /// Interleaved position + normal + texcoord + tangent for lit shading,
+    /// with vertex normals split across edges sharper than `crease_angle_deg`.
+    ///
+    /// Smooth regions (curved CAD surfaces) keep angle-weighted averaged normals;
+    /// hard edges (90-degree corners, cap rims, box edges) receive crisp normals
+    /// instead of smearing one averaged normal across both sides.
+    pub fn phong_buffers_creased(&self, crease_angle_deg: f32) -> (Vec<[f32; 12]>, Vec<u32>) {
+        let cos_thresh = crease_angle_deg.to_radians().cos().clamp(-1.0, 1.0);
+        let vcount = self.positions.len();
+        let mut vertex_faces: Vec<Vec<u32>> = vec![Vec::new(); vcount];
+        for (fi, f) in self.faces.iter().enumerate() {
+            for &v in &f.vertices {
+                if let Some(list) = vertex_faces.get_mut(v as usize) {
+                    list.push(fi as u32);
+                }
+            }
+        }
+
+        let default_uv = [0.0f32, 0.0];
+        let default_tangent = [1.0f32, 0.0, 0.0, 1.0];
+        let mut out_vertices: Vec<[f32; 12]> = Vec::new();
+        let mut out_indices: Vec<u32> = Vec::with_capacity(self.faces.len() * 3);
+        let mut dedupe: HashMap<(u32, i32, i32, i32), u32> = HashMap::new();
+
+        for f in &self.faces {
+            let fnorm = f.normal;
+            for k in 0..3 {
+                let v = f.vertices[k];
+                let vf = vertex_faces.get(v as usize);
+                let mut n = Vec3::ZERO;
+                if let Some(list) = vf {
+                    for &gf in list {
+                        let g = &self.faces[gf as usize];
+                        if g.normal.dot(fnorm) >= cos_thresh {
+                            let gp = [
+                                self.positions[g.vertices[0] as usize],
+                                self.positions[g.vertices[1] as usize],
+                                self.positions[g.vertices[2] as usize],
+                            ];
+                            let kk = g.vertices.iter().position(|&x| x == v).unwrap_or(0);
+                            n += g.normal * corner_angle(gp, kk);
+                        }
+                    }
+                }
+                let n = if n.length_squared() > 1e-20 {
+                    n.normalize()
+                } else {
+                    fnorm
+                };
+                let key = (
+                    v,
+                    (n.x * 32767.0).round() as i32,
+                    (n.y * 32767.0).round() as i32,
+                    (n.z * 32767.0).round() as i32,
+                );
+                let idx = *dedupe.entry(key).or_insert_with(|| {
+                    let id = out_vertices.len() as u32;
+                    let p = self.positions[v as usize];
+                    let uv = self.texcoords.get(v as usize).copied().unwrap_or(default_uv);
+                    let t = self.tangents.get(v as usize).copied().unwrap_or(default_tangent);
+                    out_vertices.push([
+                        p.x, p.y, p.z, n.x, n.y, n.z, uv[0], uv[1],
+                        t[0], t[1], t[2], t[3],
+                    ]);
+                    id
+                });
+                out_indices.push(idx);
+            }
+        }
+        (out_vertices, out_indices)
     }
 
     /// Interleaved position + normal + texcoord + tangent for lit shading.

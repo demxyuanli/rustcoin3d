@@ -17,6 +17,7 @@ pub mod dof_pass;
 pub mod flat_draw_cache;
 pub mod frustum;
 pub mod global_tables;
+pub mod grid;
 pub mod gpu_culling;
 pub mod gpu_particles;
 pub mod gpu_resource;
@@ -44,6 +45,7 @@ pub mod post_processor;
 pub mod render_action;
 mod sub_entity_draw;
 pub mod shape_cache;
+pub mod spec_adapter;
 pub mod light_packing;
 pub mod traversal;
 pub mod render_graph;
@@ -53,6 +55,7 @@ pub mod selection_outline;
 pub mod settings;
 pub mod shader_permutation;
 pub mod shader_reload;
+pub mod snapshot;
 pub mod shadow_map;
 pub mod shadow_omni;
 pub mod shadow_pass;
@@ -78,6 +81,7 @@ pub use shader_reload::ShaderHotReload;
 pub use ssr_pass::SsrPass;
 pub use taa::{TaaJitter, TaaPass};
 pub use frustum::Frustum;
+pub use grid::{GridDrawMode, GridKind, GridPlane, GridSettings};
 pub use gpu_resource::{EdgeLineKind, GpuResourceManager, GpuUniformPool, MeshId};
 pub use cluster_lighting::{ClusterLightCuller, ClusterLightResources, GpuPointLight, GpuSpotLight};
 pub use compositor::{
@@ -103,10 +107,23 @@ pub use shape_cache::{
     set_feature_crease_angle, ShapeKey, CachedShapeData, clamp_edge_positions,
     feature_crease_angle, MAX_EDGE_POSITIONS, MESHLET_TRIANGLE_THRESHOLD,
 };
+pub use rc3d_core::fidelity::{
+    EdgeOverlaySource, EdgeSource, FidelityPolicy, GeometryFidelity, GeometrySourceKind,
+    MeshEdgeDerive, NormalSource,
+};
+pub use rc3d_core::geometry_spec::{
+    EdgeSetKind, GeometryBounds, GeometryEdgeSet, GeometryPart, GeometrySpec, GeometrySpecError,
+    GeometrySpecKey, GeometrySpecRequest, GeometrySpecRequestDocument, GeometrySpecResponseDocument,
+    GeometryVertex, RefinementMode, GEOMETRY_SPEC_VERSION,
+};
+pub use spec_adapter::{
+    decode_geometry_spec, DecodedGeometrySpec, GeometrySpecCache,
+};
 pub use renderer::{
     AdaptiveControl, BatchAnalysis, FrameDiagnostics, FrameStats, MemoryBudget, NodeTypeDrawStat,
     Renderer,
 };
+pub use snapshot::{downsample_rgba, SnapshotOptions};
 pub use settings::{DisplaySettings, LightingSettings, PostEffectSettings, RenderSettings};
 pub use texture_cache::{ibl_from_image_path, TextureCache, TextureHandle};
 pub use vertex::{

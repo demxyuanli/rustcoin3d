@@ -58,6 +58,7 @@ pub fn build_ui_ctx(
                 cluster_lights: r.enable_cluster_lights,
                 omni_shadows: r.enable_omni_shadows,
                 ldr_fxaa: r.enable_ldr_fxaa,
+                ldr_smaa: r.enable_ldr_smaa,
                 screen_space_edges: r.screen_space_edges,
                 screen_space_selection_outline: r.screen_space_selection_outline,
                 gpu_cull: r.gpu_culling_enabled(),
@@ -67,9 +68,20 @@ pub fn build_ui_ctx(
         hdr_enabled: r.map(|r| r.hdr_post_processing).unwrap_or(false),
         vsync_enabled: r.map(|r| r.vsync_enabled()).unwrap_or(true),
         grid_enabled: r.map(|r| r.grid_enabled).unwrap_or(false),
+        grid_settings: r
+            .map(|r| r.grid_settings.clone())
+            .unwrap_or_default(),
+        show_origin_trihedron: r.map(|r| r.show_origin_trihedron).unwrap_or(false),
+        origin_trihedron_size: r.map(|r| r.origin_trihedron_size).unwrap_or(1.0),
+        show_mesh_nodes: r.map(|r| r.show_mesh_nodes).unwrap_or(false),
+        cad_plaster_shading: r.map(|r| r.cad_plaster_shading).unwrap_or(false),
         hud_enabled: r.map(|r| r.hud_enabled).unwrap_or(true),
         outline_width: r.map(|r| r.outline_width).unwrap_or(1.0),
         outline_color: r.map(|r| r.outline_color).unwrap_or([1.0, 0.5, 0.0, 1.0]),
+        selection_fill_opacity: r.map(|r| r.selection_fill_opacity).unwrap_or(0.22),
+        selection_fill_color: r
+            .map(|r| r.selection_fill_color)
+            .unwrap_or([0.502, 0.784, 1.0, 1.0]),
         xray_mode: r.map(|r| r.xray_mode).unwrap_or(false),
         ghost_unselected: r.map(|r| r.ghost_unselected).unwrap_or(false),
         ghost_opacity: r.map(|r| r.ghost_opacity).unwrap_or(0.18),

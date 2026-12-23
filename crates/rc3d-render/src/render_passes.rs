@@ -52,6 +52,8 @@ pub(crate) struct PassContext<'a> {
     pub adaptive_quality: AdaptiveQuality,
     pub outline_width: f32,
     pub outline_color: [f32; 4],
+    pub selection_fill_opacity: f32,
+    pub selection_fill_color: [f32; 4],
     pub meshlet_indices: &'a [usize],
     pub camera_pos: [f32; 3],
     pub depth_reversed_z: bool,

@@ -4,3 +4,4 @@
 //! that drives the [`rc3d_engine_api::Engine`] facade.
 
 pub mod common;
+pub mod scenes;

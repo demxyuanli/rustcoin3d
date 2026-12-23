@@ -1,4 +1,6 @@
 //! Shape and mesh nodes.
+use rc3d_core::fidelity::GeometryFidelity;
+use rc3d_core::geometry_spec::GeometrySpec;
 use rc3d_core::math::Vec3;
 use serde::{Deserialize, Serialize};
 use crate::animation::{AnimationClip, Skeleton, VertexSkinData};
@@ -102,6 +104,28 @@ pub struct IndexedFaceSetNode {
     /// Per-tessellated-triangle CAD face id. Empty = triangle index is the face id.
     #[serde(default)]
     pub face_ids: Vec<u32>,
+    /// Optional per-vertex RGBA nodal colors aligned with the coordinate points
+    /// (empty = default white). Supports nodal color presentation
+    /// (`MeshVS_NodalColorPrsBuilder`) on legacy coordinate/coord_index meshes.
+    /// Ignored when `geometry_spec` is present (the spec carries its own colors).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodal_colors: Vec<[f32; 4]>,
+    /// Geometry provenance supplied by an exact/provider path. `None` means
+    /// the render collector infers mesh provenance from the available data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<GeometryFidelity>,
+    /// Provider-supplied feature/topological edge segments in local space (pairs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feature_edges: Vec<[f32; 3]>,
+    /// Provider-supplied full wireframe edge segments in local space (pairs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wire_edges: Vec<[f32; 3]>,
+    /// Canonical geometry data-spec document. When present the render side
+    /// decodes this document directly and ignores the legacy coordinate/normal
+    /// elements above. Geometry producers write this document; no renderer
+    /// code calls back into the producer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_spec: Option<GeometrySpec>,
 }
 
 impl IndexedFaceSetNode {
@@ -112,8 +136,67 @@ impl IndexedFaceSetNode {
         }
     }
 
+    /// Build a node whose authoritative geometry is a canonical data-spec
+    /// document. Legacy `coord_index` / edge mirrors are derived for scenes
+    /// that still serialize or inspect the old fields; render and CPU-side
+    /// consumers read `geometry_spec` directly.
+    pub fn from_geometry_spec(spec: GeometrySpec) -> Self {
+        let coord_index = spec
+            .indices
+            .chunks_exact(3)
+            .flat_map(|tri| [tri[0] as i32, tri[1] as i32, tri[2] as i32, -1])
+            .collect();
+        Self {
+            coord_index,
+            fidelity: Some(spec.fidelity),
+            feature_edges: spec.feature_edges(),
+            wire_edges: spec.wire_edges(),
+            geometry_spec: Some(spec),
+            ..Default::default()
+        }
+    }
+
+    /// Enable `MeshVS_DMF_Shrink` presentation on the attached data-backed
+    /// geometry by pulling every triangle toward its centroid. The underlying
+    /// `geometry_spec` is replaced by the derived shrunk variant.
+    pub fn apply_shrink(&mut self, shrink_coeff: f32) {
+        let Some(spec) = self.geometry_spec.as_ref() else {
+            return;
+        };
+        let shrunk = rc3d_core::geometry_presentation::shrink_geometry_spec(spec, shrink_coeff);
+        self.geometry_spec = Some(shrunk);
+    }
+
+    /// Populate per-node colors from a scalar field using the
+    /// `NodalColorPrsBuilder` colormap mapping.
+    pub fn apply_nodal_colors(
+        &mut self,
+        scalars: &[f32],
+        builder: &crate::annotation::NodalColorPrsBuilder,
+    ) {
+        builder.apply_to_face_set(self, scalars);
+        if let Some(spec) = self.geometry_spec.as_mut() {
+            builder.apply_to_spec(spec, scalars);
+        }
+    }
+
+    /// Clear per-vertex nodal colors (reverts to material color).
+    pub fn clear_nodal_colors(&mut self) {
+        self.nodal_colors.clear();
+        if let Some(spec) = self.geometry_spec.as_mut() {
+            spec.nodal_colors.clear();
+            spec.invalidate_key_cache();
+        }
+    }
+
     /// CAD face id for tessellated triangle `tri`.
+    ///
+    /// GeometrySpec parts are authoritative when a document is attached;
+    /// legacy `face_ids` remain as a fallback for scenes without a spec.
     pub fn face_id(&self, tri: u32) -> u32 {
+        if let Some(spec) = &self.geometry_spec {
+            return spec.face_id_for_triangle(tri);
+        }
         self.face_ids
             .get(tri as usize)
             .copied()

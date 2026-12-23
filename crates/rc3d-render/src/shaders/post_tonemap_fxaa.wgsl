@@ -59,23 +59,43 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(t_hdr));
     let r = 1.0 / max(dims, vec2<f32>(1.0));
 
-    // Sample HDR scene (center + 4 neighbors for FXAA edge detection)
+    // Directional FXAA on the HDR scene using tonemapped luminance for edge
+    // detection so highlights do not dominate the search.
     let c_m = textureSampleLevel(t_hdr, s_point, i.uv, 0.0).rgb;
-    let c_l = textureSampleLevel(t_hdr, s_point, i.uv + vec2<f32>(-r.x, 0.0), 0.0).rgb;
-    let c_r = textureSampleLevel(t_hdr, s_point, i.uv + vec2<f32>( r.x, 0.0), 0.0).rgb;
-    let c_d = textureSampleLevel(t_hdr, s_point, i.uv + vec2<f32>(0.0, -r.y), 0.0).rgb;
-    let c_u = textureSampleLevel(t_hdr, s_point, i.uv + vec2<f32>(0.0,  r.y), 0.0).rgb;
-
-    // FXAA edge detection on tonemapped luminance
+    let c_nw = textureSampleLevel(t_hdr, s_point, i.uv + r * vec2<f32>(-1.0, -1.0), 0.0).rgb;
+    let c_ne = textureSampleLevel(t_hdr, s_point, i.uv + r * vec2<f32>(1.0, -1.0), 0.0).rgb;
+    let c_sw = textureSampleLevel(t_hdr, s_point, i.uv + r * vec2<f32>(-1.0, 1.0), 0.0).rgb;
+    let c_se = textureSampleLevel(t_hdr, s_point, i.uv + r * vec2<f32>(1.0, 1.0), 0.0).rgb;
     let l_m = luma(tonemap_aces(c_m));
-    let l_l = luma(tonemap_aces(c_l));
-    let l_r = luma(tonemap_aces(c_r));
-    let l_d = luma(tonemap_aces(c_d));
-    let l_u = luma(tonemap_aces(c_u));
-    let edge = max(max(abs(l_m - l_l), abs(l_m - l_r)), max(abs(l_m - l_d), abs(l_m - l_u)));
-    let blend = clamp(edge * 8.0, 0.0, 1.0);
-    let avg = (c_l + c_r + c_d + c_u) * 0.25;
-    var filtered = mix(c_m, avg, blend);
+    let l_nw = luma(tonemap_aces(c_nw));
+    let l_ne = luma(tonemap_aces(c_ne));
+    let l_sw = luma(tonemap_aces(c_sw));
+    let l_se = luma(tonemap_aces(c_se));
+    let l_min = min(l_m, min(min(l_nw, l_ne), min(l_sw, l_se)));
+    let l_max = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)));
+    var filtered = c_m;
+    if (l_max - l_min >= max(0.0312, l_max * 0.125)) {
+        let dir_x = -((l_nw + l_ne) - (l_sw + l_se));
+        let dir_y = (l_nw + l_sw) - (l_ne + l_se);
+        let dir_reduce = max((l_nw + l_ne + l_sw + l_se) * 0.03125, 0.0078125);
+        let rcp_min = 1.0 / (min(abs(dir_x), abs(dir_y)) + dir_reduce);
+        let span_max = 8.0;
+        let dir = clamp(
+            vec2<f32>(dir_x * rcp_min, dir_y * rcp_min),
+            vec2<f32>(-span_max),
+            vec2<f32>(span_max),
+        ) * r;
+        let rgb_a = 0.5 * (
+            textureSampleLevel(t_hdr, s_point, i.uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
+            textureSampleLevel(t_hdr, s_point, i.uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb
+        );
+        let rgb_b = rgb_a * 0.5 + 0.25 * (
+            textureSampleLevel(t_hdr, s_point, i.uv - dir * 0.5, 0.0).rgb +
+            textureSampleLevel(t_hdr, s_point, i.uv + dir * 0.5, 0.0).rgb
+        );
+        let l_b = luma(tonemap_aces(rgb_b));
+        filtered = select(rgb_b, rgb_a, l_b < l_min || l_b > l_max);
+    }
 
     // Chromatic aberration: offset R and B channels
     if params.chromatic > 0.0 {

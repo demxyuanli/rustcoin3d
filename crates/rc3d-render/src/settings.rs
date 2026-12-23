@@ -46,6 +46,7 @@ pub struct PostEffectSettings {
     pub dof: bool,
     pub volumetric_fog: bool,
     pub ldr_fxaa: bool,
+    pub ldr_smaa: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +63,10 @@ pub struct DisplaySettings {
     pub hud_enabled: bool,
     pub outline_width: f32,
     pub outline_color: [f32; 4],
+    /// Additive fill tint strength on selected pixels (0 disables). Default 0.22.
+    pub selection_fill_opacity: f32,
+    /// Additive fill tint color for selected faces. Default: Mayo/OCCT sky blue (#80C8FF).
+    pub selection_fill_color: [f32; 4],
     /// Feature edge overlay color (ShadedWithEdges / FlatWithEdge).
     pub feature_edge_color: [f32; 4],
     /// Feature / wireframe edge core width in pixels.
@@ -86,6 +91,7 @@ impl Default for PostEffectSettings {
             dof: false,
             volumetric_fog: false,
             ldr_fxaa: true,
+            ldr_smaa: false,
         }
     }
 }
@@ -108,6 +114,8 @@ impl Default for DisplaySettings {
             hud_enabled: true,
             outline_width: 1.0,
             outline_color: [1.0, 0.5, 0.0, 1.0],
+            selection_fill_opacity: 0.22,
+            selection_fill_color: [0.502, 0.784, 1.0, 1.0],
             feature_edge_color: [0.06, 0.07, 0.09, 1.0],
             feature_edge_width: 1.0,
             xray_mode: false,

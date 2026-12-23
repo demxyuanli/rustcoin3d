@@ -89,7 +89,10 @@ pub(super) fn file_menu(
                     .add_filter(t(loc, "filter.png"), &["png"])
                     .save_file()
                 {
-                    push(EditorCommand::ExportScreenshot(path));
+                    chrome.snapshot = Some(crate::ui::types::SnapshotDialogState {
+                        path,
+                        options: chrome.last_snapshot_options,
+                    });
                 }
             }
             if ui.button(t(loc, "file.export_svg")).clicked() {

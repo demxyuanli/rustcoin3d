@@ -18,6 +18,11 @@ pub struct HandleEventAction {
     pub pick_hits: Vec<PickHit>,
     /// `EventCallback` node ids (for non-pointer events or custom dispatch).
     pub event_callback_nodes: Vec<NodeId>,
+    /// Skip the pick-first ray cast for pointer events when the subtree has
+    /// no enabled `EventCallback` nodes. Hosts that only need callback
+    /// routing leave `hit_node` empty and avoid a full scene ray cast on
+    /// every button press/release.
+    pub skip_pick_without_callbacks: bool,
 }
 
 impl HandleEventAction {
@@ -28,7 +33,23 @@ impl HandleEventAction {
             hit_point: None,
             pick_hits: Vec::new(),
             event_callback_nodes: Vec::new(),
+            skip_pick_without_callbacks: false,
         }
+    }
+
+    fn has_enabled_event_callbacks(graph: &SceneGraph, node: NodeId) -> bool {
+        let Some(entry) = graph.get(node) else {
+            return false;
+        };
+        if let NodeData::EventCallback(ec) = &entry.data {
+            if ec.enabled {
+                return true;
+            }
+        }
+        entry
+            .children
+            .iter()
+            .any(|&child| Self::has_enabled_event_callbacks(graph, child))
     }
 
     fn pick_first(&mut self, graph: &SceneGraph, root: NodeId, screen_x: f32, screen_y: f32, vp_w: f32, vp_h: f32) {
@@ -109,6 +130,11 @@ impl Action for HandleEventAction {
                 self.collect_event_callback_nodes(graph, root);
             }
             Event::MouseMove { x, y, .. } => {
+                if self.skip_pick_without_callbacks
+                    && !Self::has_enabled_event_callbacks(graph, root)
+                {
+                    return;
+                }
                 let (pw, ph) = self.ctx.pointer_pick_viewport.unwrap_or((1.0, 1.0));
                 self.pick_first(graph, root, *x, *y, pw, ph);
                 if let Some(hit) = self.hit_node {
@@ -116,6 +142,11 @@ impl Action for HandleEventAction {
                 }
             }
             Event::ButtonPress { x, y, .. } | Event::ButtonRelease { x, y, .. } => {
+                if self.skip_pick_without_callbacks
+                    && !Self::has_enabled_event_callbacks(graph, root)
+                {
+                    return;
+                }
                 let (pw, ph) = self.ctx.pointer_pick_viewport.unwrap_or((1.0, 1.0));
                 self.pick_first(graph, root, *x, *y, pw, ph);
                 if let Some(hit) = self.hit_node {

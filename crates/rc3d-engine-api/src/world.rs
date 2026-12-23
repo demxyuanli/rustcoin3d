@@ -1,4 +1,4 @@
-use rc3d_actions::{LightSubsystem, State};
+use rc3d_actions::LightSubsystem;
 use rc3d_core::math::{Mat4, Vec3};
 use rc3d_core::NodeId;
 use rc3d_engine::{EngineRegistry, SimulationScheduler, TimeManager};
@@ -16,6 +16,8 @@ pub struct World {
     pub sensor_registry: SensorRegistry,
     /// Cached draw calls from previous frame for static-scene skip.
     pub cached_draw_calls: Vec<rc3d_render::render_action::DrawCall>,
+    /// Cached effect commands from the last traversal (replayed on static frames).
+    pub cached_effect_commands: rc3d_render::EffectCommands,
 }
 
 impl World {
@@ -30,6 +32,7 @@ impl World {
             collector: RenderCollector::new(),
             sensor_registry: SensorRegistry::new(),
             cached_draw_calls: Vec::new(),
+            cached_effect_commands: rc3d_render::EffectCommands::default(),
         }
     }
 
@@ -54,8 +57,7 @@ impl World {
         self.collector.light_sets = rc3d_render::light_set::LightSetTable::new();
         self.collector.light_probe_sh = [[0.0; 4]; 9];
         self.collector.light_probe_intensity = 0.0;
-        self.collector.state = State::new();
-        self.collector.state.set_display_mode(display_mode);
+        self.collector.reset_traversal_state(display_mode);
         self.collector.camera_pos = Vec3::new(0.0, 0.0, 5.0);
         self.collector.view_matrix = Mat4::IDENTITY;
         self.collector.projection_matrix = Mat4::IDENTITY;

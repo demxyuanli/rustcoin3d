@@ -87,13 +87,15 @@ pub(crate) fn scene_interaction_active(
 }
 
 fn camera_wants_continuous_redraw(engine: &Engine) -> bool {
-    if engine.controller.walk_mode || engine.controller.is_flying() {
+    if engine.controller.walk_mode
+        || engine.controller.is_flying()
+        || engine.controller.is_smoothing()
+    {
         return true;
     }
-    engine
-        .viewport_cameras
-        .active()
-        .is_some_and(|vc| vc.controller.walk_mode || vc.controller.is_flying())
+    engine.viewport_cameras.cameras.iter().any(|vc| {
+        vc.controller.walk_mode || vc.controller.is_flying() || vc.controller.is_smoothing()
+    })
 }
 
 fn pointer_needs_scene_frame(

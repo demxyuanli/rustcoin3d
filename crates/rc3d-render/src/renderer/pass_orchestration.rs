@@ -169,10 +169,20 @@ impl super::Renderer {
             && any_lit
             && self.tier_wants_shadow;
 
+        let render_aspect = match &presentation {
+            render_passes::FramePresentation::OffscreenSurface {
+                width_px,
+                height_px,
+                ..
+            } => *width_px as f32 / (*height_px).max(1) as f32,
+            render_passes::FramePresentation::Swapchain => {
+                self.config.width as f32 / self.config.height.max(1) as f32
+            }
+        };
         let (camera_proj, camera_inv_proj) = if let Some((p, ip)) = ssao_projection {
             (p, ip)
         } else {
-            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+            let aspect = render_aspect;
             let near = 0.1f32;
             let far = 1000.0f32;
             let fov = 60.0f32.to_radians();
@@ -196,7 +206,12 @@ impl super::Renderer {
             #[cfg(feature = "profiler")]
             let _span_csm = tracy_client::span!("csm_setup");
             if let Some(dir) = primary_directional_light_dir(scene) {
-                let aabb = aabb_from_scene(scene).or_else(|| union_draw_call_aabbs(visible.iter().copied()));
+                // Prefer the already-computed world AABBs on visible draw calls:
+                // traversing the scene for CSM extents resolves every GeometrySpec
+                // (O(vertices)) on each frame. Fall back to scene traversal only
+                // when no draw call carries bounds.
+                let aabb = union_draw_call_aabbs(visible.iter().copied())
+                    .or_else(|| aabb_from_scene(scene));
                 if let Some(scene_aabb) = aabb {
                     let sm_size = match self.gpu.adaptive_quality {
                         AdaptiveQuality::High => 2048,
@@ -316,6 +331,8 @@ impl super::Renderer {
             adaptive_quality: self.gpu.adaptive_quality,
             outline_width: self.outline_width,
             outline_color: self.outline_color,
+            selection_fill_opacity: self.selection_fill_opacity,
+            selection_fill_color: self.selection_fill_color,
             meshlet_indices: &meshlet_indices,
             camera_pos: [first.camera_pos.x, first.camera_pos.y, first.camera_pos.z],
             depth_reversed_z: first.depth_reversed_z,

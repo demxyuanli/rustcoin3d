@@ -36,22 +36,22 @@ fn vs_line_expanded(in: LineVertexExpandedInput) -> LineExpandedOutput {
     let p0_z = p0.z / p0.w;
     let p1_z = p1.z / p1.w;
 
-    // Line direction in NDC
-    let delta = p1_ndc - p0_ndc;
-    let len_sq = max(dot(delta, delta), 1e-12);
-    let dir = delta / sqrt(len_sq);
-    let normal = vec2<f32>(-dir.y, dir.x);
+    // Viewport size in pixels (line_params = half_width, aa, width, height).
+    let viewport_px = vec2<f32>(u.line_params.z, u.line_params.w);
 
-    // Pixel-to-NDC scale
-    let ndc_per_px_y = 2.0 / u.line_params.z;
-    let ndc_per_px_x = 2.0 / u.line_params.w;
-    let ndc_per_px = (ndc_per_px_x + ndc_per_px_y) * 0.5;
+    // Line direction in pixel space so the expanded width is uniform in x/y
+    // even when the target is not square.
+    let delta_px = (p1_ndc - p0_ndc) * 0.5 * viewport_px;
+    let len_sq = max(dot(delta_px, delta_px), 1e-12);
+    let dir_px = delta_px / sqrt(len_sq);
+    let normal_px = vec2<f32>(-dir_px.y, dir_px.x);
 
     let half_width = u.line_params.x;
     let aa_radius = u.line_params.y;
-    let total = (half_width + aa_radius) * ndc_per_px;
+    let total_px = half_width + aa_radius;
 
-    let offset_ndc = normal * in.side * total;
+    let offset_px = normal_px * in.side * total_px;
+    let offset_ndc = offset_px * 2.0 / viewport_px;
     let ndc = p0_ndc + offset_ndc;
     let w = p0.w;
     var out: LineExpandedOutput;

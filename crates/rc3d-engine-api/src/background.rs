@@ -10,6 +10,21 @@ pub struct BackgroundSettings {
     pub bot_color: [f32; 4],
 }
 
+impl BackgroundSettings {
+    /// Mayo / OCCT default CAD viewport gradient (`#8094FF` top to `#FFFFFF` bottom).
+    pub fn mayo_cad_gradient() -> Self {
+        let top = [0.502, 0.580, 1.0, 1.0];
+        Self {
+            mode: BgMode::VerticalGradient,
+            image_fit: ImageFit::Stretch,
+            image_path: None,
+            clear_color: top,
+            top_color: top,
+            bot_color: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+}
+
 impl Default for BackgroundSettings {
     fn default() -> Self {
         Self {

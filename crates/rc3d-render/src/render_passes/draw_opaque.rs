@@ -354,6 +354,7 @@ pub(super) fn draw_opaque_triangle_batches(
                         1.0,
                     ]
                 };
+                let shading = super::draw_opaque::draw_shading(renderer.cad_plaster_shading, dc);
                 let uniforms = SceneUniforms {
                     mvp: dc.mvp.to_cols_array_2d(),
                     model: dc.model_matrix.to_cols_array_2d(),
@@ -365,17 +366,12 @@ pub(super) fn draw_opaque_triangle_batches(
                         dc.ambient_color.z,
                         1.0,
                     ],
-                    specular_color: [
-                        dc.specular_color.x,
-                        dc.specular_color.y,
-                        dc.specular_color.z,
-                        1.0,
-                    ],
-                    shininess: [dc.shininess, 0.0, 0.0, 0.0],
+                    specular_color: shading.specular_color,
+                    shininess: shading.shininess,
                     clip_planes: clip_arr,
                     clip_count,
                     pbr_base_color: [dc.base_color.x, dc.base_color.y, dc.base_color.z, 1.0],
-                    pbr_metallic_roughness: [dc.metallic, dc.roughness, dc.anisotropic, 0.0],
+                    pbr_metallic_roughness: shading.pbr_metallic_roughness,
                     pbr_emissive_alpha: [
                         dc.emissive_color.x,
                         dc.emissive_color.y,
@@ -388,10 +384,10 @@ pub(super) fn draw_opaque_triangle_batches(
                         if dc.double_sided { 1.0 } else { 0.0 },
                         dc.shade_mode_w(),
                     ],
-                    pbr_clearcoat: [dc.clearcoat_factor, dc.clearcoat_roughness, dc.iridescence_factor, dc.iridescence_ior],
-                    pbr_sheen: [dc.sheen_color.x, dc.sheen_color.y, dc.sheen_color.z, dc.sheen_roughness],
-                    pbr_specular: [dc.specular_color_factor.x, dc.specular_color_factor.y, dc.specular_color_factor.z, dc.specular_factor],
-                    pbr_transmission: [dc.transmission_factor, dc.ior, dc.iridescence_thickness_min, dc.iridescence_thickness_max],
+                    pbr_clearcoat: shading.pbr_clearcoat,
+                    pbr_sheen: shading.pbr_sheen,
+                    pbr_specular: shading.pbr_specular,
+                    pbr_transmission: shading.pbr_transmission,
                     light_set_index: [head_dc.light_set_id as f32, 0.0, 0.0, 0.0],
                 };
                 if let Some(offset) = renderer.gpu.phong_pool.push_scene(&uniforms) {
@@ -622,6 +618,8 @@ pub(super) fn draw_opaque_triangle_batches(
                                 1.0,
                             ]
                         };
+                        let shading =
+                            super::draw_opaque::draw_shading(renderer.cad_plaster_shading, rep_dc);
                         let uniforms = SceneUniforms {
                             mvp: rep_dc.mvp.to_cols_array_2d(),
                             model: rep_dc.model_matrix.to_cols_array_2d(),
@@ -638,13 +636,8 @@ pub(super) fn draw_opaque_triangle_batches(
                                 rep_dc.ambient_color.z,
                                 1.0,
                             ],
-                            specular_color: [
-                                rep_dc.specular_color.x,
-                                rep_dc.specular_color.y,
-                                rep_dc.specular_color.z,
-                                1.0,
-                            ],
-                            shininess: [rep_dc.shininess, 0.0, 0.0, 0.0],
+                            specular_color: shading.specular_color,
+                            shininess: shading.shininess,
                             clip_planes: clip_arr,
                             clip_count,
                             pbr_base_color: [
@@ -653,12 +646,7 @@ pub(super) fn draw_opaque_triangle_batches(
                                 rep_dc.base_color.z,
                                 1.0,
                             ],
-                            pbr_metallic_roughness: [
-                                rep_dc.metallic,
-                                rep_dc.roughness,
-                                rep_dc.anisotropic,
-                                0.0,
-                            ],
+                            pbr_metallic_roughness: shading.pbr_metallic_roughness,
                             pbr_emissive_alpha: [
                                 rep_dc.emissive_color.x,
                                 rep_dc.emissive_color.y,
@@ -671,10 +659,10 @@ pub(super) fn draw_opaque_triangle_batches(
                                 if rep_dc.double_sided { 1.0 } else { 0.0 },
                                 rep_dc.shade_mode_w(),
                             ],
-                            pbr_clearcoat: [rep_dc.clearcoat_factor, rep_dc.clearcoat_roughness, rep_dc.iridescence_factor, rep_dc.iridescence_ior],
-                            pbr_sheen: [rep_dc.sheen_color.x, rep_dc.sheen_color.y, rep_dc.sheen_color.z, rep_dc.sheen_roughness],
-                            pbr_specular: [rep_dc.specular_color_factor.x, rep_dc.specular_color_factor.y, rep_dc.specular_color_factor.z, rep_dc.specular_factor],
-                            pbr_transmission: [rep_dc.transmission_factor, rep_dc.ior, rep_dc.iridescence_thickness_min, rep_dc.iridescence_thickness_max],
+                            pbr_clearcoat: shading.pbr_clearcoat,
+                            pbr_sheen: shading.pbr_sheen,
+                            pbr_specular: shading.pbr_specular,
+                            pbr_transmission: shading.pbr_transmission,
                             light_set_index: [rep_dc.light_set_id as f32, 0.0, 0.0, 0.0],
                         };
                         let Some(phong_offset) = renderer.gpu.phong_pool.push_scene(&uniforms)
@@ -762,6 +750,8 @@ pub(super) fn draw_opaque_triangle_batches(
                         1.0,
                     ]
                 };
+                let shading =
+                    super::draw_opaque::draw_shading(renderer.cad_plaster_shading, rep_dc);
                 let uniforms = SceneUniforms {
                     mvp: rep_dc.mvp.to_cols_array_2d(),
                     model: rep_dc.model_matrix.to_cols_array_2d(),
@@ -778,13 +768,8 @@ pub(super) fn draw_opaque_triangle_batches(
                         rep_dc.ambient_color.z,
                         1.0,
                     ],
-                    specular_color: [
-                        rep_dc.specular_color.x,
-                        rep_dc.specular_color.y,
-                        rep_dc.specular_color.z,
-                        1.0,
-                    ],
-                    shininess: [rep_dc.shininess, 0.0, 0.0, 0.0],
+                    specular_color: shading.specular_color,
+                    shininess: shading.shininess,
                     clip_planes: clip_arr,
                     clip_count,
                     pbr_base_color: [
@@ -793,12 +778,7 @@ pub(super) fn draw_opaque_triangle_batches(
                         rep_dc.base_color.z,
                         1.0,
                     ],
-                    pbr_metallic_roughness: [
-                        rep_dc.metallic,
-                        rep_dc.roughness,
-                        rep_dc.anisotropic,
-                        0.0,
-                    ],
+                    pbr_metallic_roughness: shading.pbr_metallic_roughness,
                     pbr_emissive_alpha: [
                         rep_dc.emissive_color.x,
                         rep_dc.emissive_color.y,
@@ -811,10 +791,10 @@ pub(super) fn draw_opaque_triangle_batches(
                         if rep_dc.double_sided { 1.0 } else { 0.0 },
                         rep_dc.shade_mode_w(),
                     ],
-                    pbr_clearcoat: [rep_dc.clearcoat_factor, rep_dc.clearcoat_roughness, rep_dc.iridescence_factor, rep_dc.iridescence_ior],
-                    pbr_sheen: [rep_dc.sheen_color.x, rep_dc.sheen_color.y, rep_dc.sheen_color.z, rep_dc.sheen_roughness],
-                    pbr_specular: [rep_dc.specular_color_factor.x, rep_dc.specular_color_factor.y, rep_dc.specular_color_factor.z, rep_dc.specular_factor],
-                    pbr_transmission: [rep_dc.transmission_factor, rep_dc.ior, rep_dc.iridescence_thickness_min, rep_dc.iridescence_thickness_max],
+                    pbr_clearcoat: shading.pbr_clearcoat,
+                    pbr_sheen: shading.pbr_sheen,
+                    pbr_specular: shading.pbr_specular,
+                    pbr_transmission: shading.pbr_transmission,
                     light_set_index: [rep_dc.light_set_id as f32, 0.0, 0.0, 0.0],
                 };
                 let Some(phong_offset) = renderer.gpu.phong_pool.push_scene(&uniforms) else {
@@ -851,6 +831,63 @@ pub(super) fn draw_opaque_triangle_batches(
 
     if any_flat {
         draw_flat_triangle_batches(renderer, pass, ctx, flat_solid_pipeline);
+    }
+}
+
+/// Effective shading material parameters for a draw call.
+pub(crate) struct DrawShading {
+    pub specular_color: [f32; 4],
+    pub shininess: [f32; 4],
+    pub pbr_metallic_roughness: [f32; 4],
+    pub pbr_clearcoat: [f32; 4],
+    pub pbr_sheen: [f32; 4],
+    pub pbr_specular: [f32; 4],
+    pub pbr_transmission: [f32; 4],
+}
+
+/// Resolve draw shading, applying OCCT `Graphic3d_NOM_PLASTER` overrides when
+/// `cad_plaster_shading` is enabled.
+pub(crate) fn draw_shading(plaster: bool, dc: &crate::render_action::DrawCall) -> DrawShading {
+    if plaster {
+        DrawShading {
+            specular_color: [0.02, 0.02, 0.02, 1.0],
+            shininess: [1.0, 0.0, 0.0, 0.0],
+            pbr_metallic_roughness: [0.0, 0.95, 0.0, 0.0],
+            pbr_clearcoat: [0.0, 0.0, 0.0, 1.3],
+            pbr_sheen: [0.0, 0.0, 0.0, 0.0],
+            pbr_specular: [1.0, 1.0, 1.0, 0.03],
+            pbr_transmission: [0.0, 1.5, 100.0, 400.0],
+        }
+    } else {
+        DrawShading {
+            specular_color: [dc.specular_color.x, dc.specular_color.y, dc.specular_color.z, 1.0],
+            shininess: [dc.shininess, 0.0, 0.0, 0.0],
+            pbr_metallic_roughness: [dc.metallic, dc.roughness, dc.anisotropic, 0.0],
+            pbr_clearcoat: [
+                dc.clearcoat_factor,
+                dc.clearcoat_roughness,
+                dc.iridescence_factor,
+                dc.iridescence_ior,
+            ],
+            pbr_sheen: [
+                dc.sheen_color.x,
+                dc.sheen_color.y,
+                dc.sheen_color.z,
+                dc.sheen_roughness,
+            ],
+            pbr_specular: [
+                dc.specular_color_factor.x,
+                dc.specular_color_factor.y,
+                dc.specular_color_factor.z,
+                dc.specular_factor,
+            ],
+            pbr_transmission: [
+                dc.transmission_factor,
+                dc.ior,
+                dc.iridescence_thickness_min,
+                dc.iridescence_thickness_max,
+            ],
+        }
     }
 }
 

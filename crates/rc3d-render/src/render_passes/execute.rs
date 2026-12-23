@@ -49,11 +49,17 @@ pub(crate) fn execute_passes(
         renderer.ensure_post_fx_targets();
     }
     let on_swapchain = matches!(presentation, FramePresentation::Swapchain);
-    let use_ldr_fxaa = !renderer.hdr_post_processing && renderer.enable_ldr_fxaa;
+    let use_ldr_smaa = !renderer.hdr_post_processing && renderer.enable_ldr_smaa;
+    let use_ldr_fxaa = !renderer.hdr_post_processing && renderer.enable_ldr_fxaa && !use_ldr_smaa;
     let need_comp_film = on_swapchain && renderer.compositor_needs_ldr_film();
-    let use_ldr_film = !renderer.hdr_post_processing && on_swapchain && (use_ldr_fxaa || need_comp_film);
+    // LDR anti-aliasing runs through the shade-film path for every presentation
+    // target so offscreen captures (render_to_image / viewport textures) are AA'd too.
+    let use_ldr_film = !renderer.hdr_post_processing && (use_ldr_fxaa || use_ldr_smaa || need_comp_film);
     if use_ldr_film {
         renderer.ensure_ldr_shade_target();
+    }
+    if use_ldr_smaa {
+        renderer.ensure_ldr_smaa_target();
     }
     let scene_pl = renderer
         .gpu.pipelines
@@ -97,6 +103,7 @@ pub(crate) fn execute_passes(
         pass_vp,
         scene_pl,
         use_ldr_fxaa,
+        use_ldr_smaa,
         use_ldr_film,
         need_comp_film,
     );

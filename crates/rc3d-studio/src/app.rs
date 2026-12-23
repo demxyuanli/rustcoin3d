@@ -23,6 +23,13 @@ use crate::redraw::{
 };
 use crate::win_shell;
 
+fn apply_cursor(window: &winit::window::Window, state: &mut HostState, icon: CursorIcon) {
+    if state.last_cursor != Some(icon) {
+        window.set_cursor(icon);
+        state.last_cursor = Some(icon);
+    }
+}
+
 pub struct StudioApp {
     engine: Option<Engine>,
     editor: Option<Editor>,
@@ -33,7 +40,7 @@ pub struct StudioApp {
 }
 
 impl StudioApp {
-    pub fn new(graph: SceneGraph, cad_matrix: bool) -> Self {
+    pub fn new(graph: SceneGraph, cad_matrix: bool, open_path: Option<std::path::PathBuf>) -> Self {
         let prefs = crate::prefs::load();
         let mut session = EditorSession::default();
         session.ui_theme = prefs.theme;
@@ -41,10 +48,30 @@ impl StudioApp {
         session.keymap = prefs.keymap.clone();
         session.file_dialog_dir = prefs.last_folder.clone();
         let mut pending = graph;
-        if let Some(path) = &prefs.last_document {
-            if let Ok(g) = rc3d_editor::document::load_native_scene(path) {
-                pending = g;
-                session.document_path = Some(path.clone());
+        let mut pending_import = None;
+        let mut applied_open = false;
+        if let Some(path) = open_path {
+            if rc3d_editor::document::is_native_scene(&path) {
+                match rc3d_editor::document::load_native_scene(&path) {
+                    Ok(g) => {
+                        pending = g;
+                        session.document_path = Some(path.clone());
+                        applied_open = true;
+                    }
+                    Err(e) => log::warn!("open scene failed: {e}"),
+                }
+            } else {
+                pending = rc3d_editor::document::blank_scene();
+                pending_import = Some(path);
+                applied_open = true;
+            }
+        }
+        if !applied_open {
+            if let Some(path) = &prefs.last_document {
+                if let Ok(g) = rc3d_editor::document::load_native_scene(path) {
+                    pending = g;
+                    session.document_path = Some(path.clone());
+                }
             }
         }
         Self {
@@ -55,6 +82,7 @@ impl StudioApp {
                 interaction: EditorInteractionState::default(),
                 session,
                 pending_graph: Some(pending),
+                pending_import,
                 cursor_pos: None,
                 recent: prefs.recent,
                 last_autosave: std::time::Instant::now(),
@@ -66,6 +94,7 @@ impl StudioApp {
                 docks_resizing: false,
                 viewport_split_resizing: false,
                 splash_start: std::time::Instant::now(),
+                last_cursor: None,
             },
             on_resize_edge: false,
             cad_matrix,
@@ -87,7 +116,7 @@ impl ApplicationHandler for StudioApp {
         // first `Ready` frame so the splash is visible while it runs.
         let mut engine = Engine::new(&window);
         engine.controller = CameraController::new(rc3d_core::math::Vec3::ZERO, 10.0);
-        engine.set_display_mode(DisplayMode::Shaded);
+        engine.set_display_mode(DisplayMode::ShadedWithEdges);
         engine.add_overlay_viewport(rc3d_editor::ui::nav_cube::nav_cube_overlay());
         let mut editor = Editor::new(&window, &engine);
         editor.enable_studio_shell("rustcoin3d Studio");
@@ -155,10 +184,10 @@ impl ApplicationHandler for StudioApp {
                 window.scale_factor(),
                 window.is_maximized(),
             ) {
-                window.set_cursor(win_shell::cursor_for_resize(dir));
+                apply_cursor(window, &mut self.state, win_shell::cursor_for_resize(dir));
                 self.on_resize_edge = true;
             } else if self.on_resize_edge {
-                window.set_cursor(CursorIcon::Default);
+                apply_cursor(window, &mut self.state, CursorIcon::Default);
                 self.on_resize_edge = false;
             }
         }
@@ -288,9 +317,9 @@ impl ApplicationHandler for StudioApp {
                         .view_split_drag
                         .or(self.state.interaction.view_split_hover),
                 ) {
-                    window.set_cursor(cursor);
+                    apply_cursor(window, &mut self.state, cursor);
                 } else {
-                    window.set_cursor(CursorIcon::Default);
+                    apply_cursor(window, &mut self.state, CursorIcon::Default);
                 }
                 schedule_pointer_redraw(
                     &mut self.state,
@@ -380,6 +409,8 @@ impl ApplicationHandler for StudioApp {
                         left_orbit: false,
                         pick_on_click: false,
                         camera: false,
+                        pick_on_move: false,
+                        scene_pointer_pick: false,
                     },
                 );
                 if let PhysicalKey::Code(code) = key.physical_key {
@@ -436,6 +467,9 @@ impl ApplicationHandler for StudioApp {
             }
             return;
         }
+        // Event-driven pacing: each presented frame requests the next one while
+        // interacting, so the loop sleeps on Wait between frames instead of
+        // busy-spinning with Poll while the swapchain is vsync-limited.
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
         if let (Some(engine), Some(editor)) =
             (self.engine.as_mut(), self.editor.as_mut())
@@ -448,7 +482,8 @@ impl ApplicationHandler for StudioApp {
                 &self.state.recent,
                 &mut self.state.last_prefs_save,
             );
-            if should_keep_redrawing(engine, &self.state.interaction, editor) {
+            let keep_redrawing = should_keep_redrawing(engine, &self.state.interaction, editor);
+            if keep_redrawing {
                 if let Some(window) = self.window.as_ref() {
                     schedule_redraw(&mut self.state, window, RedrawKind::Full);
                 }

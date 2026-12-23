@@ -30,12 +30,32 @@ pub struct Vertex {
     pub texcoord: [f32; 2],
     /// Tangent vector (xyz) + handedness (w ∈ {-1, 1})
     pub tangent: [f32; 4],
+    /// Per-vertex color multiplying the material base color (white = off).
+    /// Used for nodal color presentation (`MeshVS_NodalColorPrsBuilder`).
+    pub color: [f32; 4],
+}
+
+impl Default for Vertex {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            texcoord: [0.0; 2],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            color: [1.0; 4],
+        }
+    }
 }
 
 impl Vertex {
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
-        const ATTRIBUTES: [wgpu::VertexAttribute; 4] =
-            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4];
+        const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x2,
+            3 => Float32x4,
+            4 => Float32x4
+        ];
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,

@@ -445,6 +445,35 @@ impl Renderer {
         }
     }
 
+    pub(crate) fn ensure_ldr_smaa_target(&mut self) {
+        let w = self.pass_target_size.0.max(1);
+        let h = self.pass_target_size.1.max(1);
+        let need_new = self.gpu.smaa_edge_tex.as_ref().map_or(true, |t| {
+            let s = t.size();
+            s.width != w || s.height != h
+        });
+        if need_new {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("SMAA edge mask"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.gpu.smaa_edge_tex = Some(texture);
+            self.gpu.smaa_edge_view = Some(view);
+        }
+    }
+
     /// Full-size RGBA retain of the last scene film (pre-egui) for UI-only redraws.
     pub(crate) fn ensure_ui_retain_target(&mut self) {
         let w = self.config.width.max(1);

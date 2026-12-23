@@ -114,11 +114,12 @@ impl State {
     }
 
     pub fn lights(&self) -> &[LightData] {
-        &self.get_el_ref::<LightElement>(ElementId(6)).lights
+        self.get_el_ref::<LightElement>(ElementId(6)).lights.as_slice()
     }
 
     pub fn add_light(&mut self, light: LightData) {
-        self.get_el_mut::<LightElement>(ElementId(6)).lights.push(light);
+        let element = self.get_el_mut::<LightElement>(ElementId(6));
+        std::sync::Arc::make_mut(&mut element.lights).push(light);
     }
 
     pub fn texture_coordinate2(&self) -> &TextureCoordinate2Element {

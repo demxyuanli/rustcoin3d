@@ -4,6 +4,7 @@
 //! Geometry parsing (STEP, IGES) has been removed.
 
 pub mod fbx;
+pub mod geometry_spec;
 pub mod gltf;
 pub mod obj;
 pub mod stl;
@@ -11,10 +12,23 @@ mod draco;
 mod ktx2;
 
 pub use fbx::{parse_fbx_file, FbxError};
+pub use geometry_spec::{
+    attach_geometry_spec_to_node, geometry_spec_from_imported_mesh,
+    geometry_spec_to_scene_graph, geometry_spec_triangle_positions, load_geometry_spec_scene,
+    parse_geometry_spec_json, parse_geometry_spec_request_json,
+    parse_geometry_spec_response_json, parts_from_triangle_slots, read_geometry_spec_file,
+    read_geometry_spec_request_file, read_geometry_spec_response_file,
+    serialize_geometry_spec, serialize_geometry_spec_request, serialize_geometry_spec_response,
+    write_geometry_spec_file, write_geometry_spec_request_file,
+    write_geometry_spec_response_file, GeometrySpecIoError, ImportedMeshSpecInput,
+};
 pub use gltf::{parse_gltf_file, GltfError};
-pub use obj::{parse_obj, parse_obj_file, ObjError};
+pub use obj::{
+    parse_obj, parse_obj_file, serialize_obj_from_spec, write_obj_spec, ObjError,
+};
 pub use stl::{
-    parse_stl, parse_stl_file, parse_stl_triangles, write_ascii_stl, write_binary_stl, StlError,
+    parse_stl, parse_stl_file, parse_stl_triangles, write_ascii_stl, write_ascii_stl_spec,
+    write_binary_stl, write_binary_stl_spec, StlError,
 };
 
 use std::path::Path;

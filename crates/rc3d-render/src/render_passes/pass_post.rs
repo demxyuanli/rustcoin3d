@@ -413,6 +413,93 @@ pub(super) fn pass_copy_texture(
     pass.dispatch_workgroups(wg_x, wg_y, 1);
 }
 
+/// Two-pass SMAA on the LDR film: edge detection writes an R8 mask, then the
+/// morphological blend reconstructs anti-aliased coverage onto `swap_view`.
+pub(super) fn pass_smaa_ldr_to_swapchain(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    pl: &PostFxPipelines,
+    ldr_scene_view: &wgpu::TextureView,
+    edge_view: &wgpu::TextureView,
+    swap_view: &wgpu::TextureView,
+    bg_color: wgpu::Color,
+) {
+    let edge_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("SMAA Edge BG"),
+        layout: &pl.smaa_edge_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(ldr_scene_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&pl.tonemap_sampler),
+            },
+        ],
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("SMAA Edge Detection"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: edge_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pl.smaa_edge_pipeline);
+        pass.set_bind_group(0, &edge_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    let blend_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("SMAA Blend BG"),
+        layout: &pl.smaa_blend_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(ldr_scene_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&pl.tonemap_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(edge_view),
+            },
+        ],
+    });
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("SMAA Blend to swapchain"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: swap_view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                // Fullscreen blit destination. Line overlays run after this pass.
+                load: wgpu::LoadOp::Clear(bg_color),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(&pl.smaa_blend_pipeline);
+    pass.set_bind_group(0, &blend_bg, &[]);
+    pass.draw(0..3, 0..1);
+}
+
 pub(super) fn pass_fxaa_ldr_to_swapchain(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,

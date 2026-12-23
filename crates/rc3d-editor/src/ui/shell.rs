@@ -244,6 +244,78 @@ pub(super) fn draw_export3d_dialog(
     }
 }
 
+/// Lightweight options dialog for "Export screenshot PNG..." (size, keep
+/// aspect ratio, supersampling antialiasing).
+pub(super) fn draw_snapshot_dialog(
+    ctx: &egui::Context,
+    ui_ctx: &EditorUiContext,
+    chrome: &mut EditorChromeState,
+    push: &mut impl FnMut(EditorCommand),
+) {
+    let Some(state) = chrome.snapshot.as_mut() else {
+        return;
+    };
+    let loc = ui_ctx.ui_locale;
+    let mut close = false;
+    let mut export = false;
+
+    egui::Window::new(t(loc, "snapshot.title"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            let target = state
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            ui.label(format!("{}: {target}", t(loc, "export3d.path")));
+            ui.add_space(6.0);
+            let o = &mut state.options;
+            ui.horizontal(|ui| {
+                ui.label(t(loc, "snapshot.width"));
+                ui.add(egui::DragValue::new(&mut o.width).speed(16).range(16..=8192));
+                ui.label(t(loc, "snapshot.height"));
+                ui.add(egui::DragValue::new(&mut o.height).speed(16).range(16..=8192));
+            });
+            ui.checkbox(&mut o.keep_aspect_ratio, t(loc, "snapshot.keep_aspect"));
+            ui.horizontal(|ui| {
+                ui.label(t(loc, "snapshot.aa"));
+                for factor in [1_u32, 2, 4] {
+                    if ui
+                        .selectable_label(o.supersample == factor, format!("{factor}x"))
+                        .clicked()
+                    {
+                        o.supersample = factor;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(t(loc, "export3d.export")).clicked() {
+                    export = true;
+                }
+                if ui.button(t(loc, "export3d.cancel")).clicked() {
+                    close = true;
+                }
+            });
+        });
+
+    if export {
+        if let Some(state) = chrome.snapshot.take() {
+            chrome.last_snapshot_options = state.options;
+            let cmd = EditorCommand::ExportScreenshot {
+                path: state.path,
+                options: state.options,
+            };
+            push(cmd);
+        }
+    } else if close {
+        chrome.snapshot = None;
+    }
+}
+
 /// Panel window opened by the caption-bar gear icon. Reuses the shared
 /// settings body (theme / language / keymap); `chrome.settings_open` binds
 /// the native window close (X) button.

@@ -41,6 +41,44 @@ fn render_panel(ui: &mut egui::Ui, ui_ctx: &EditorUiContext, push: &mut impl FnM
     check_cmd(ui, loc, &mut vsync, "render.vsync", EditorCommand::SetVsyncEnabled, push);
     let mut grid = ui_ctx.grid_enabled;
     check_cmd(ui, loc, &mut grid, "view.grid", EditorCommand::SetGridEnabled, push);
+    draw_grid_settings(ui, loc, ui_ctx, push);
+    let mut plaster = ui_ctx.cad_plaster_shading;
+    check_cmd(
+        ui,
+        loc,
+        &mut plaster,
+        "render.plaster",
+        EditorCommand::SetCadPlasterShading,
+        push,
+    );
+    let mut mesh_nodes = ui_ctx.show_mesh_nodes;
+    check_cmd(
+        ui,
+        loc,
+        &mut mesh_nodes,
+        "render.mesh_nodes",
+        EditorCommand::SetShowMeshNodes,
+        push,
+    );
+    let mut tri = ui_ctx.show_origin_trihedron;
+    check_cmd(
+        ui,
+        loc,
+        &mut tri,
+        "grid.origin_trihedron",
+        EditorCommand::SetShowOriginTrihedron,
+        push,
+    );
+    let mut tri_size = ui_ctx.origin_trihedron_size;
+    if ui
+        .add(
+            egui::Slider::new(&mut tri_size, 0.1_f32..=10.0)
+                .text(t(loc, "grid.trihedron_size")),
+        )
+        .changed()
+    {
+        push(EditorCommand::SetOriginTrihedronSize(tri_size));
+    }
     let mut hud = ui_ctx.hud_enabled;
     check_cmd(ui, loc, &mut hud, "view.hud", EditorCommand::SetHudEnabled, push);
     let mut xray = ui_ctx.xray_mode;
@@ -227,6 +265,21 @@ fn render_panel(ui: &mut egui::Ui, ui_ctx: &EditorUiContext, push: &mut impl FnM
     if ui.color_edit_button_rgba_unmultiplied(&mut oc).changed() {
         push(EditorCommand::SetOutlineColor(oc));
     }
+    let mut sf = ui_ctx.selection_fill_opacity;
+    if ui
+        .add(egui::Slider::new(&mut sf, 0.0..=1.0).text(t(loc, "edge.selection_fill")))
+        .changed()
+    {
+        push(EditorCommand::SetSelectionFillOpacity(sf));
+    }
+    let mut sfc = ui_ctx.selection_fill_color;
+    if ui
+        .color_edit_button_rgba_unmultiplied(&mut sfc)
+        .on_hover_text(t(loc, "edge.selection_fill_color"))
+        .changed()
+    {
+        push(EditorCommand::SetSelectionFillColor(sfc));
+    }
 
     ui.separator();
     ui.label(t(loc, "edge.feature"));
@@ -245,4 +298,145 @@ fn render_panel(ui: &mut egui::Ui, ui_ctx: &EditorUiContext, push: &mut impl FnM
     ui.separator();
     ui.label(t(loc, "render.features"));
     crate::ui::menus::view_render_features_menu(ui, ui_ctx, push);
+}
+
+fn draw_grid_settings(
+    ui: &mut egui::Ui,
+    loc: crate::ui::i18n::UiLocale,
+    ui_ctx: &EditorUiContext,
+    push: &mut impl FnMut(EditorCommand),
+) {
+    use rc3d_render::{GridDrawMode, GridKind, GridPlane};
+    let mut gs = ui_ctx.grid_settings.clone();
+    let mut changed = false;
+    if !ui_ctx.grid_enabled {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(t(loc, "grid.plane"));
+        for plane in GridPlane::ALL {
+            if ui.selectable_label(gs.plane == plane, plane.label()).clicked() {
+                gs.plane = plane;
+                changed = true;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(t(loc, "grid.kind"));
+        if ui
+            .selectable_label(gs.kind == GridKind::Rectangular, t(loc, "grid.rect"))
+            .clicked()
+        {
+            gs.kind = GridKind::Rectangular;
+            changed = true;
+        }
+        if ui
+            .selectable_label(gs.kind == GridKind::Circular, t(loc, "grid.circular"))
+            .clicked()
+        {
+            gs.kind = GridKind::Circular;
+            changed = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(t(loc, "grid.draw_mode"));
+        if ui
+            .selectable_label(gs.draw_mode == GridDrawMode::Lines, t(loc, "grid.lines"))
+            .clicked()
+        {
+            gs.draw_mode = GridDrawMode::Lines;
+            changed = true;
+        }
+        if ui
+            .selectable_label(gs.draw_mode == GridDrawMode::Points, t(loc, "grid.points"))
+            .clicked()
+        {
+            gs.draw_mode = GridDrawMode::Points;
+            changed = true;
+        }
+    });
+    if ui
+        .add(
+            egui::Slider::new(&mut gs.major_every, 1_u32..=50)
+                .text(t(loc, "grid.major_every")),
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    ui.horizontal(|ui| {
+        ui.label(t(loc, "grid.colors"));
+        if ui
+            .color_edit_button_rgba_unmultiplied(&mut gs.color_base)
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .color_edit_button_rgba_unmultiplied(&mut gs.color_tenth)
+            .changed()
+        {
+            changed = true;
+        }
+    });
+    match gs.kind {
+        GridKind::Rectangular => {
+            ui.horizontal(|ui| {
+                ui.label(t(loc, "grid.step"));
+                changed |= ui
+                    .add(egui::DragValue::new(&mut gs.rect_step[0]).speed(0.01).range(0.001..=1000.0))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut gs.rect_step[1]).speed(0.01).range(0.001..=1000.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t(loc, "grid.size"));
+                changed |= ui
+                    .add(egui::DragValue::new(&mut gs.rect_size[0]).speed(0.1).range(0.1..=10000.0))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut gs.rect_size[1]).speed(0.1).range(0.1..=10000.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t(loc, "grid.origin"));
+                changed |= ui
+                    .add(egui::DragValue::new(&mut gs.rect_origin[0]).speed(0.1))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut gs.rect_origin[1]).speed(0.1))
+                    .changed();
+            });
+            changed |= ui
+                .add(egui::Slider::new(&mut gs.rect_rotation_deg, -180.0..=180.0).text(t(loc, "grid.rotation")))
+                .changed();
+        }
+        GridKind::Circular => {
+            changed |= ui
+                .add(egui::Slider::new(&mut gs.circular_radius, 0.1..=10000.0).text(t(loc, "grid.radius")))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut gs.circular_radius_step, 0.01..=1000.0).text(t(loc, "grid.radius_step")))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut gs.circular_divisions, 3_u32..=360).text(t(loc, "grid.divisions")))
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label(t(loc, "grid.origin"));
+                changed |= ui
+                    .add(egui::DragValue::new(&mut gs.circular_origin[0]).speed(0.1))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut gs.circular_origin[1]).speed(0.1))
+                    .changed();
+            });
+            changed |= ui
+                .add(egui::Slider::new(&mut gs.circular_rotation_deg, -180.0..=180.0).text(t(loc, "grid.rotation")))
+                .changed();
+        }
+    }
+    if changed {
+        push(EditorCommand::SetGridSettings(gs));
+    }
 }

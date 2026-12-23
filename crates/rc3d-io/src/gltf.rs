@@ -186,37 +186,38 @@ fn build_scene(
 
             graph.add_child(
                 separator_id,
-                NodeData::Coordinate3(Coordinate3Node::from_points(positions)),
+                NodeData::Coordinate3(Coordinate3Node::from_points(positions.clone())),
             );
 
+            let mut authored_normals: Option<Vec<Vec3>> = None;
             if let Some(normals) = draco_normals {
-                graph.add_child(
-                    separator_id,
-                    NodeData::Normal(NormalNode::from_vectors(normals)),
-                );
+                authored_normals = Some(normals);
             } else if let Some(normals_iter) = reader.read_normals() {
-                let normals: Vec<Vec3> = normals_iter.map(Vec3::from).collect();
+                authored_normals = Some(normals_iter.map(Vec3::from).collect());
+            }
+            if let Some(ref normals) = authored_normals {
                 graph.add_child(
                     separator_id,
-                    NodeData::Normal(NormalNode::from_vectors(normals)),
+                    NodeData::Normal(NormalNode::from_vectors(normals.clone())),
                 );
             }
 
+            let mut authored_uvs: Option<Vec<[f32; 2]>> = None;
             if let Some(uvs) = draco_uvs {
                 if !uvs.is_empty() {
-                    graph.add_child(
-                        separator_id,
-                        NodeData::TextureCoordinate2(TextureCoordinate2Node::from_points(uvs)),
-                    );
+                    authored_uvs = Some(uvs);
                 }
             } else if let Some(uv_iter) = reader.read_tex_coords(0) {
                 let uvs: Vec<[f32; 2]> = uv_iter.into_f32().map(|uv| [uv[0], uv[1]]).collect();
                 if !uvs.is_empty() {
-                    graph.add_child(
-                        separator_id,
-                        NodeData::TextureCoordinate2(TextureCoordinate2Node::from_points(uvs)),
-                    );
+                    authored_uvs = Some(uvs);
                 }
+            }
+            if let Some(ref uvs) = authored_uvs {
+                graph.add_child(
+                    separator_id,
+                    NodeData::TextureCoordinate2(TextureCoordinate2Node::from_points(uvs.clone())),
+                );
             }
 
             let coord_index: Vec<i32> = if let Some(indices) = draco_indices {
@@ -226,10 +227,21 @@ fn build_scene(
             };
 
             if !coord_index.is_empty() {
-                graph.add_child(
-                    separator_id,
-                    NodeData::IndexedFaceSet(IndexedFaceSetNode::from_coord_index(coord_index)),
+                let tri_indices = rc3d_mesh::tri_indices_from_coord_index(&coord_index);
+                let spec = crate::geometry_spec::geometry_spec_from_imported_mesh(
+                    crate::geometry_spec::ImportedMeshSpecInput {
+                        positions: &positions,
+                        normals: authored_normals.as_deref(),
+                        texcoords: authored_uvs.as_deref(),
+                        indices: &tri_indices,
+                        material_slots: None,
+                    },
                 );
+                let mut ifs = IndexedFaceSetNode::from_coord_index(coord_index);
+                if !spec.vertices.is_empty() {
+                    crate::geometry_spec::attach_geometry_spec_to_node(&mut ifs, spec);
+                }
+                graph.add_child(separator_id, NodeData::IndexedFaceSet(ifs));
             }
 
             let material_node = build_material_node(document, &prim, images, base_dir);

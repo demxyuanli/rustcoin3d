@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use rc3d_core::geometry_spec::GeometrySpec;
 use rc3d_core::math::{Mat4, Vec3};
 use rc3d_core::NodeId;
 use rc3d_scene::node_data::{IndexedFaceSetNode, MaterialNode};
@@ -96,10 +97,10 @@ pub fn extract_scene(graph: &SceneGraph) -> Vec<ExtractedMesh> {
 struct MeshCollector {
     meshes: Vec<ExtractedMesh>,
     matrix: Mat4,
-    points_stack: Vec<Option<Vec<Vec3>>>,
-    pending_points: Option<Vec<Vec3>>,
-    uv_stack: Vec<Option<Vec<[f32; 2]>>>,
-    pending_uv: Option<Vec<[f32; 2]>>,
+    coordinate_stack: Vec<Option<NodeId>>,
+    coordinate_node: Option<NodeId>,
+    uv_stack: Vec<Option<NodeId>>,
+    uv_node: Option<NodeId>,
     color: Option<[f32; 4]>,
     color_stack: Vec<Option<[f32; 4]>>,
     /// Active material albedo texture path (read from the file system once).
@@ -113,10 +114,10 @@ impl MeshCollector {
         Self {
             meshes: Vec::new(),
             matrix: Mat4::IDENTITY,
-            points_stack: Vec::new(),
-            pending_points: None,
+            coordinate_stack: Vec::new(),
+            coordinate_node: None,
             uv_stack: Vec::new(),
-            pending_uv: None,
+            uv_node: None,
             color: None,
             color_stack: Vec::new(),
             texture_path: None,
@@ -200,7 +201,8 @@ impl MeshCollector {
         diffuse: Option<[f32; 4]>,
         assembly: &[String],
     ) {
-        self.emit_range(local, 0, local.tri_indices.len() / 3, diffuse, None, assembly);
+        let tex = self.texture_path.clone();
+        self.emit_range(local, 0, local.tri_indices.len() / 3, diffuse, tex, assembly);
     }
 
     /// Like [`Self::emit`] but only for triangles `[tri_begin, tri_end)`,
@@ -291,8 +293,8 @@ impl MeshCollector {
 
     fn push_indexed_face_set(
         &mut self,
-        points: Vec<Vec3>,
-        uv: Option<Vec<[f32; 2]>>,
+        points: &[Vec3],
+        uv: Option<&[[f32; 2]]>,
         ifs: &IndexedFaceSetNode,
         assembly: &[String],
     ) {
@@ -301,14 +303,15 @@ impl MeshCollector {
         }
         let mesh = match uv {
             Some(uv) if uv.len() == points.len() => {
-                rc3d_mesh::TriangleMesh::from_indexed_face_set_tex(&points, &uv, &ifs.coord_index)
+                rc3d_mesh::TriangleMesh::from_indexed_face_set_tex(points, uv, &ifs.coord_index)
             }
-            _ => rc3d_mesh::TriangleMesh::from_indexed_face_set(&points, &ifs.coord_index),
+            _ => rc3d_mesh::TriangleMesh::from_indexed_face_set(points, &ifs.coord_index),
         };
         if !ifs.material_groups.is_empty() && !ifs.materials.is_empty() {
             // Per-face materials: split the index buffer into one mesh per
             // material group, matching three.js BufferGeometry.group ranges
             // (group.start / count are expressed in tessellated indices).
+            let tex = self.texture_path.clone();
             for group in &ifs.material_groups {
                 let tri_begin = (group.start / 3) as usize;
                 let tri_end = ((group.start + group.count) / 3) as usize;
@@ -318,7 +321,72 @@ impl MeshCollector {
                 let Some(mat) = ifs.materials.get(group.material_index as usize) else {
                     continue;
                 };
-                self.emit_range(&mesh, tri_begin, tri_end, Self::color_of(mat), None, assembly);
+                self.emit_range(
+                    &mesh,
+                    tri_begin,
+                    tri_end,
+                    Self::color_of(mat),
+                    tex.clone(),
+                    assembly,
+                );
+            }
+            return;
+        }
+        self.emit(&mesh, self.color, assembly);
+    }
+
+    fn push_geometry_spec(
+        &mut self,
+        spec: &GeometrySpec,
+        ifs: &IndexedFaceSetNode,
+        assembly: &[String],
+    ) {
+        let Ok(mesh) = rc3d_mesh::fidelity::geometry_spec_to_triangle_mesh(spec) else {
+            return;
+        };
+        if mesh.positions.is_empty() || mesh.tri_indices.len() < 3 {
+            return;
+        }
+        let tex = self.texture_path.clone();
+        if !spec.parts.is_empty() && !ifs.materials.is_empty() {
+            for part in &spec.parts {
+                let tri_begin = (part.index_start / 3) as usize;
+                let tri_end = ((part.index_start + part.index_count) / 3) as usize;
+                if tri_begin >= tri_end || tri_end > mesh.tri_indices.len() / 3 {
+                    continue;
+                }
+                let Some(mat) = ifs.materials.get(part.material_slot as usize) else {
+                    continue;
+                };
+                self.emit_range(
+                    &mesh,
+                    tri_begin,
+                    tri_end,
+                    Self::color_of(mat),
+                    tex.clone(),
+                    assembly,
+                );
+            }
+            return;
+        }
+        if !ifs.material_groups.is_empty() && !ifs.materials.is_empty() {
+            for group in &ifs.material_groups {
+                let tri_begin = (group.start / 3) as usize;
+                let tri_end = ((group.start + group.count) / 3) as usize;
+                if tri_begin >= tri_end || tri_end > mesh.tri_indices.len() / 3 {
+                    continue;
+                }
+                let Some(mat) = ifs.materials.get(group.material_index as usize) else {
+                    continue;
+                };
+                self.emit_range(
+                    &mesh,
+                    tri_begin,
+                    tri_end,
+                    Self::color_of(mat),
+                    tex.clone(),
+                    assembly,
+                );
             }
             return;
         }
@@ -353,17 +421,41 @@ impl rc3d_scene::traversal::TraversalMatrices for MeshCollector {
     }
 }
 
+impl MeshCollector {
+    fn resolve_coordinate_points(
+        graph: &SceneGraph,
+        node: Option<NodeId>,
+    ) -> Option<&[Vec3]> {
+        let id = node?;
+        match graph.get(id).map(|entry| &entry.data) {
+            Some(NodeData::Coordinate3(coord)) => Some(coord.point.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn resolve_texture_coords(
+        graph: &SceneGraph,
+        node: Option<NodeId>,
+    ) -> Option<&[[f32; 2]]> {
+        let id = node?;
+        match graph.get(id).map(|entry| &entry.data) {
+            Some(NodeData::TextureCoordinate2(tex)) => Some(tex.point.as_slice()),
+            _ => None,
+        }
+    }
+}
+
 impl SceneVisitor for MeshCollector {
     fn enter_separator(&mut self) {
-        self.points_stack.push(self.pending_points.take());
-        self.uv_stack.push(self.pending_uv.take());
+        self.coordinate_stack.push(self.coordinate_node.take());
+        self.uv_stack.push(self.uv_node.take());
         self.color_stack.push(self.color);
         self.texture_stack.push(self.texture_path.take());
     }
 
     fn leave_separator(&mut self) {
-        self.pending_points = self.points_stack.pop().flatten();
-        self.pending_uv = self.uv_stack.pop().flatten();
+        self.coordinate_node = self.coordinate_stack.pop().flatten();
+        self.uv_node = self.uv_stack.pop().flatten();
         self.color = self.color_stack.pop().flatten();
         self.texture_path = self.texture_stack.pop().flatten();
     }
@@ -383,15 +475,21 @@ impl SceneVisitor for MeshCollector {
                 self.color = Self::color_of(mat);
                 self.texture_path = mat.albedo_texture.clone();
             }
-            NodeData::Coordinate3(c3) => {
-                self.pending_points = Some(c3.point.clone());
+            NodeData::Coordinate3(_) => {
+                self.coordinate_node = Some(node);
             }
-            NodeData::TextureCoordinate2(tc2) => {
-                self.pending_uv = Some(tc2.point.clone());
+            NodeData::TextureCoordinate2(_) => {
+                self.uv_node = Some(node);
             }
             NodeData::IndexedFaceSet(ifs) => {
-                if let Some(points) = self.pending_points.take() {
-                    let uv = self.pending_uv.take();
+                let points_node = self.coordinate_node.take();
+                let uv_node = self.uv_node.take();
+                if let Some(spec) = &ifs.geometry_spec {
+                    self.push_geometry_spec(spec, ifs, &assembly);
+                } else if let Some(points) =
+                    Self::resolve_coordinate_points(graph, points_node)
+                {
+                    let uv = Self::resolve_texture_coords(graph, uv_node);
                     self.push_indexed_face_set(points, uv, ifs, &assembly);
                 }
             }

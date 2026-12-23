@@ -23,8 +23,13 @@ impl super::Renderer {
         self.texture_streamer.poll_completed(&self.device, &self.queue);
 
         self.cpu_span.begin_frame();
+        let scene_input_static = std::mem::take(&mut self.scene_input_static);
 
         self.begin_frame_gpu_resources();
+
+        if !self.overlay_pass {
+            self.update_node_marker_lines(draw_calls);
+        }
 
         if self.overlay_pass {
             return self.finish_overlay_pass(draw_calls, scene, presentation, ssao_projection);
@@ -87,14 +92,18 @@ impl super::Renderer {
             );
         }
 
-        // ── Populate FlatDrawCache as side effect (for future incremental traversal) ──
-        self.cpu_span.measure("cache_update", || {
-            crate::render_action::populate_cache_from_draw_calls(
-                &mut self.draw_cache,
-                draw_calls,
-                &mut self.texture_table,
-            );
-        });
+        // ── Populate FlatDrawCache only when the parallel traversal path consumes it ──
+        // The default render loop consumes DrawCalls directly; rebuilding the flat
+        // cache every frame is dead work (per-draw metadata + texture interning).
+        if self.frame.parallel_traversal_enabled {
+            self.cpu_span.measure("cache_update", || {
+                crate::render_action::populate_cache_from_draw_calls(
+                    &mut self.draw_cache,
+                    draw_calls,
+                    &mut self.texture_table,
+                );
+            });
+        }
         self.frame.frame_counter = self.frame.frame_counter.wrapping_add(1);
         // Resolve interaction degradation/recovery before computing passes so shadow/outline
         // and tier-driven flags match this frame's PassContext.
@@ -196,92 +205,97 @@ impl super::Renderer {
         self.frame.scene_depth_reversed_z = first.depth_reversed_z;
         // Camera moved? Force re-cull even if AABBs are static.
         let camera_moved = vp != prev_vp;
-        if camera_moved {
+        if camera_moved || !scene_input_static {
             self.frame.static_frame_count = 0;
         }
         self.frame.last_vp = vp;
         let frustum = Frustum::from_view_projection(vp, first.depth_reversed_z);
 
         let visible: Vec<&DrawCall> = self.cpu_span.measure("bvh_frustum_cull", || {
-            // Build BVH items: reuse cached Vec when count matches (skip allocation),
-            // otherwise allocate a fresh one.
-            let bvh_items = match self.frame.cached_bvh {
-                Some((_, ref mut cached_items)) if cached_items.len() == draw_calls.len() => {
-                for (i, dc) in draw_calls.iter().enumerate() {
-                    if let Some(ref aabb) = dc.aabb {
-                        cached_items[i] = (aabb.clone(), i as u32);
+            let mut fully_static = self.frame.bvh_fully_static;
+            let mut frame_count = self.frame.static_frame_count;
+            let skip_static_cull =
+                scene_input_static && fully_static && frame_count >= 1 && !camera_moved;
+            if skip_static_cull {
+                frame_count += 1;
+                self.frame.visible_indices.clear();
+                self.frame.visible_indices
+                    .extend_from_slice(&self.frame.static_visible_indices);
+            } else {
+                let mut rebuilt = true;
+                let mut can_reuse = false;
+                if let Some((bvh, items)) = self.frame.cached_bvh.as_mut() {
+                    if items.len() == draw_calls.len()
+                        && draw_calls.iter().all(|dc| dc.aabb.is_some())
+                    {
+                        let mut updates: Vec<(usize, rc3d_core::Aabb)> = Vec::new();
+                        for (i, dc) in draw_calls.iter().enumerate() {
+                            let aabb = dc.aabb.as_ref().expect("checked above");
+                            let old = &items[i].0;
+                            if old.min != aabb.min || old.max != aabb.max {
+                                updates.push((i, aabb.clone()));
+                            }
+                        }
+                        if updates.is_empty() {
+                            fully_static = true;
+                            frame_count += 1;
+                        } else {
+                            let mut new_items = items.clone();
+                            for (i, aabb) in updates.iter() {
+                                new_items[*i] = (aabb.clone(), *i as u32);
+                            }
+                            bvh.incremental_update(&updates, &new_items);
+                            *items = new_items;
+                            fully_static = false;
+                            frame_count = 0;
+                        }
+                        rebuilt = false;
+                        can_reuse = fully_static && frame_count >= 2;
                     }
                 }
-                std::mem::take(cached_items)
-                }
-                _ => {
-                draw_calls
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, dc)| dc.aabb.as_ref().map(|a| (a.clone(), i as u32)))
-                    .collect()
-                }
-            };
-
-            let bvh = match self.frame.cached_bvh {
-                Some((ref mut cached, ref mut _items)) if _items.len() == bvh_items.len() => {
-                    let updates: Vec<(usize, rc3d_core::Aabb)> = bvh_items.iter()
+                if rebuilt {
+                    let bvh_items: Vec<(rc3d_core::Aabb, u32)> = draw_calls
+                        .iter()
                         .enumerate()
-                        .filter(|(i, (aabb, _))| {
-                            _items.get(*i).map_or(true, |(old, _)| {
-                                old.min != aabb.min || old.max != aabb.max
-                            })
-                        })
-                        .map(|(i, (aabb, _))| (i, aabb.clone()))
+                        .filter_map(|(i, dc)| dc.aabb.as_ref().map(|a| (a.clone(), i as u32)))
                         .collect();
-                    let fully_static = updates.is_empty();
-                    cached.incremental_update(&updates, &bvh_items);
-                    *_items = bvh_items;
-                    if fully_static {
-                        self.frame.bvh_fully_static = true;
-                        self.frame.static_frame_count += 1;
-                    } else {
-                        self.frame.bvh_fully_static = false;
-                        self.frame.static_frame_count = 0;
-                    }
-                    &*cached
-                }
-                _ => {
-                    self.frame.bvh_fully_static = false;
-                    self.frame.static_frame_count = 0;
                     let bvh = rc3d_core::Bvh::build(&bvh_items);
                     self.frame.cached_bvh = Some((bvh, bvh_items));
-                    &self.frame.cached_bvh.as_ref().unwrap().0
+                    fully_static = false;
+                    frame_count = 0;
                 }
-            };
-
-            // Static frame fast path: if BVH is fully static for 2+ consecutive frames,
-            // reuse cached visible indices and skip the BVH query entirely.
-            if self.frame.bvh_fully_static && self.frame.static_frame_count >= 2 {
                 self.frame.visible_indices.clear();
-                self.frame.visible_indices.extend_from_slice(&self.frame.static_visible_indices);
-            } else {
-                self.frame.visible_indices.clear();
-                if bvh.is_empty() {
-                    self.frame.visible_indices.extend(0..draw_calls.len());
+                if can_reuse {
+                    self.frame.visible_indices
+                        .extend_from_slice(&self.frame.static_visible_indices);
                 } else {
-                    self.frame.bvh_out.clear();
-                    bvh.query_filter(|aabb| frustum.intersects_aabb(aabb), &mut self.frame.bvh_out);
-                    for &idx in &self.frame.bvh_out {
-                        self.frame.visible_indices.push(idx as usize);
-                    }
-                    for (i, dc) in draw_calls.iter().enumerate() {
-                        if dc.aabb.is_none() {
-                            self.frame.visible_indices.push(i);
+                    let bvh = &self.frame.cached_bvh.as_ref().unwrap().0;
+                    if bvh.is_empty() {
+                        self.frame.visible_indices.extend(0..draw_calls.len());
+                    } else {
+                        self.frame.bvh_out.clear();
+                        bvh.query_filter(
+                            |aabb| frustum.intersects_aabb(aabb),
+                            &mut self.frame.bvh_out,
+                        );
+                        for &idx in &self.frame.bvh_out {
+                            self.frame.visible_indices.push(idx as usize);
                         }
+                        for (i, dc) in draw_calls.iter().enumerate() {
+                            if dc.aabb.is_none() {
+                                self.frame.visible_indices.push(i);
+                            }
+                        }
+                        self.frame.visible_indices.sort_unstable();
+                        self.frame.visible_indices.dedup();
                     }
-                    self.frame.visible_indices.sort_unstable();
-                    self.frame.visible_indices.dedup();
+                    self.frame.static_visible_indices.clear();
+                    self.frame.static_visible_indices
+                        .extend_from_slice(&self.frame.visible_indices);
                 }
-                // Cache visible indices for static frame reuse
-                self.frame.static_visible_indices.clear();
-                self.frame.static_visible_indices.extend_from_slice(&self.frame.visible_indices);
             }
+            self.frame.bvh_fully_static = fully_static;
+            self.frame.static_frame_count = frame_count;
             self.frame.visible_indices.iter().map(|&i| &draw_calls[i]).collect()
         });
 
@@ -451,5 +465,67 @@ impl super::Renderer {
             crate::render_passes::pass_effects::EffectCommands::default(),
             vp,
         )
+    }
+}
+
+impl super::Renderer {
+    /// Rebuild marker crosses for mesh vertex display mode from the current draw calls.
+    pub(crate) fn update_node_marker_lines(&mut self, draw_calls: &[DrawCall]) {
+        self.node_marker_lines.clear();
+        if !self.show_mesh_nodes {
+            return;
+        }
+        use crate::vertex::LineVertex;
+        use glam::Vec3;
+        use std::collections::HashSet;
+        const MAX_MARKERS: usize = 60_000;
+        let mut seen: HashSet<[u32; 3]> = HashSet::new();
+        let mut markers = 0usize;
+        for dc in draw_calls {
+            if dc.vertices.is_empty() {
+                continue;
+            }
+            let model = dc.model_matrix;
+            let extent = dc
+                .aabb
+                .as_ref()
+                .map(|b| (b.max - b.min).length())
+                .unwrap_or(1.0);
+            let scale = model
+                .x_axis
+                .truncate()
+                .length()
+                .max(model.y_axis.truncate().length())
+                .max(model.z_axis.truncate().length())
+                .max(1e-4);
+            let half = (extent * 0.006).clamp(0.002 * scale, 0.25 * scale);
+            for v in dc.vertices.iter() {
+                if markers >= MAX_MARKERS {
+                    return;
+                }
+                let p = model.transform_point3(Vec3::from_array(v.position));
+                let key = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+                if !seen.insert(key) {
+                    continue;
+                }
+                markers += 1;
+                let mut push = |a: Vec3, b: Vec3| {
+                    self.node_marker_lines.push(LineVertex { position: a.to_array() });
+                    self.node_marker_lines.push(LineVertex { position: b.to_array() });
+                };
+                push(
+                    Vec3::new(p.x - half, p.y, p.z),
+                    Vec3::new(p.x + half, p.y, p.z),
+                );
+                push(
+                    Vec3::new(p.x, p.y - half, p.z),
+                    Vec3::new(p.x, p.y + half, p.z),
+                );
+                push(
+                    Vec3::new(p.x, p.y, p.z - half),
+                    Vec3::new(p.x, p.y, p.z + half),
+                );
+            }
+        }
     }
 }

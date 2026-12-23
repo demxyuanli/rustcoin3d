@@ -23,7 +23,6 @@ impl super::Renderer {
                 render_passes::FramePresentation::Swapchain, None,
             );
         }
-
         // Dynamic resolution: render to downscaled intermediate, then upscale to swapchain.
         let (ew, eh) = (self.config.width, self.config.height);
         self.ensure_interaction_downscale_targets(ew, eh);
@@ -54,8 +53,10 @@ impl super::Renderer {
         // Downscaled depth mismatches full-res intermediate targets (LDR shade, HDR post-fx).
         // Save and disable both so execute_passes renders directly to the offscreen surface.
         let saved_ldr_fxaa = self.enable_ldr_fxaa;
+        let saved_ldr_smaa = self.enable_ldr_smaa;
         let saved_hdr = self.hdr_post_processing;
         self.enable_ldr_fxaa = false;
+        self.enable_ldr_smaa = false;
         self.hdr_post_processing = false;
 
         let stats = self.render_draw_calls_core(
@@ -71,6 +72,7 @@ impl super::Renderer {
 
         self.hdr_post_processing = saved_hdr;
         self.enable_ldr_fxaa = saved_ldr_fxaa;
+        self.enable_ldr_smaa = saved_ldr_smaa;
 
         // Restore original depth + intermediate textures (the downscaled depth
         // and its views go back into the interaction cache for reuse).
@@ -168,11 +170,13 @@ impl super::Renderer {
 
         let saved_hdr = self.hdr_post_processing;
         let saved_fxaa = self.enable_ldr_fxaa;
+        let saved_smaa = self.enable_ldr_smaa;
         let saved_hud = self.hud_enabled;
         let saved_hzb = self.gpu.hzb.take();
 
         self.hdr_post_processing = false;
-        self.enable_ldr_fxaa = false;
+        self.enable_ldr_smaa = false;
+        self.enable_ldr_fxaa = true;
         self.hud_enabled = false;
 
         if let Some(ref baker) = self.gpu.hzb_baker {
@@ -196,6 +200,7 @@ impl super::Renderer {
         self.gpu.depth_texture = saved_depth;
         self.hdr_post_processing = saved_hdr;
         self.enable_ldr_fxaa = saved_fxaa;
+        self.enable_ldr_smaa = saved_smaa;
         self.hud_enabled = saved_hud;
         self.gpu.hzb = saved_hzb;
         stats
@@ -348,8 +353,33 @@ impl super::Renderer {
         }
     }
 
+    /// Render an offscreen snapshot with custom size, keep-ratio and
+    /// supersampling anti-aliasing (OCCT/Mayo `ToPixMap` parity).
+    pub fn render_to_image_with_options(
+        &mut self,
+        draw_calls: &[DrawCall],
+        scene: &SceneGraph,
+        options: crate::snapshot::SnapshotOptions,
+    ) -> (u32, u32, Vec<u8>) {
+        let surface = self.surface_size();
+        let (out_w, out_h) = options.output_size(surface);
+        let ss = options.supersample.clamp(1, 4);
+        let (rw, rh) = (out_w.saturating_mul(ss), out_h.saturating_mul(ss));
+        let (w, h, pixels) = self.render_to_image(draw_calls, scene, rw, rh);
+        if ss == 1 {
+            return (w, h, pixels);
+        }
+        let (dw, dh, down) = crate::snapshot::downsample_rgba(&pixels, w, h, ss);
+        (dw, dh, down)
+    }
+
     /// Render a scene to an offscreen RGBA8 image. Returns (width, height, pixels).
     /// Useful for headless rendering, thumbnails, and automated testing.
+    ///
+    /// When the capture aspect differs from the active viewport aspect, the
+    /// draw calls' clip-space X axis is rescaled to the capture aspect so the
+    /// offscreen image matches what a viewport of that size would show, without
+    /// resizing the surface or modifying the scene camera projection.
     pub fn render_to_image(
         &mut self,
         draw_calls: &[DrawCall],
@@ -357,6 +387,31 @@ impl super::Renderer {
         width: u32,
         height: u32,
     ) -> (u32, u32, Vec<u8>) {
+        let width = width.max(1);
+        let height = height.max(1);
+        let source_aspect = self
+            .frame
+            .viewport_layout
+            .active()
+            .map(|vp| vp.rect.aspect())
+            .filter(|a| a.is_finite() && *a > 1.0e-4)
+            .unwrap_or_else(|| {
+                self.config.width as f32 / self.config.height.max(1) as f32
+            });
+        let target_aspect = width as f32 / height as f32;
+        let aspect_adjusted: Option<Vec<DrawCall>> =
+            if (source_aspect - target_aspect).abs() > 1.0e-4 {
+                let x_scale = source_aspect / target_aspect;
+                let mut adjusted = draw_calls.to_vec();
+                let scale = Mat4::from_scale(glam::Vec3::new(x_scale, 1.0, 1.0));
+                for dc in &mut adjusted {
+                    dc.mvp = scale * dc.mvp;
+                }
+                Some(adjusted)
+            } else {
+                None
+            };
+        let draw_calls: &[DrawCall] = aspect_adjusted.as_deref().unwrap_or(draw_calls);
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         // Match swapchain / post-process pipeline color format (typically Bgra8UnormSrgb).
         let format = self.config.format;
@@ -377,7 +432,35 @@ impl super::Renderer {
             width_px: width,
             height_px: height,
         };
+
+        // Offscreen targets have their own extent; swap in matching depth/HZB
+        // and disable swapchain-sized post targets so attachments agree.
+        let saved_depth = self.gpu.depth_texture.take();
+        self.create_depth_texture_at(width, height);
+        let saved_hdr = self.hdr_post_processing;
+        let saved_fxaa = self.enable_ldr_fxaa;
+        let saved_smaa = self.enable_ldr_smaa;
+        let saved_hud = self.hud_enabled;
+        let saved_hzb = self.gpu.hzb.take();
+        // Offscreen exports always run the LDR FXAA film path; it is sized to the
+        // requested capture extent instead of the swapchain extent.
+        self.hdr_post_processing = false;
+        self.enable_ldr_smaa = false;
+        self.enable_ldr_fxaa = true;
+        self.hud_enabled = false;
+        if let Some(ref baker) = self.gpu.hzb_baker {
+            let bgl = &baker.downsample_bgl;
+            self.gpu.hzb = Some(crate::hzb::HzbPyramids::new(&self.device, bgl, width, height));
+        }
+
         self.render_draw_calls_core(draw_calls, scene, None, pres, None);
+
+        self.gpu.depth_texture = saved_depth;
+        self.hdr_post_processing = saved_hdr;
+        self.enable_ldr_fxaa = saved_fxaa;
+        self.enable_ldr_smaa = saved_smaa;
+        self.hud_enabled = saved_hud;
+        self.gpu.hzb = saved_hzb;
 
         let bytes_per_row = width * 4;
         let padded_bytes_per_row = bytes_per_row.div_ceil(256) * 256;

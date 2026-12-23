@@ -67,7 +67,7 @@ pub fn apply_command(
         | EditorCommand::ExportIvPath(_)
         | EditorCommand::Export3dPdf { .. }
         | EditorCommand::ExportDiagnosticsJsonPath(_)
-        | EditorCommand::ExportScreenshot(_)
+        | EditorCommand::ExportScreenshot { .. }
         | EditorCommand::ExportHiddenLineSvg(_)
         | EditorCommand::ExportQuadPack(_)
         | EditorCommand::LoadIblHdr(_) => io::apply(engine, interaction, session, cmd),
@@ -93,6 +93,11 @@ pub fn apply_command(
         | EditorCommand::SetSsEdgeThreshold(_)
         | EditorCommand::SetDisplayMode(_)
         | EditorCommand::SetGridEnabled(_)
+        | EditorCommand::SetGridSettings(_)
+        | EditorCommand::SetShowOriginTrihedron(_)
+        | EditorCommand::SetOriginTrihedronSize(_)
+        | EditorCommand::SetShowMeshNodes(_)
+        | EditorCommand::SetCadPlasterShading(_)
         | EditorCommand::SetHudEnabled(_)
         | EditorCommand::SetVsyncEnabled(_)
         | EditorCommand::SetHdrPostProcessing(_)
@@ -100,6 +105,8 @@ pub fn apply_command(
         | EditorCommand::SetIblPreset(_)
         | EditorCommand::SetOutlineWidth(_)
         | EditorCommand::SetOutlineColor(_)
+        | EditorCommand::SetSelectionFillOpacity(_)
+        | EditorCommand::SetSelectionFillColor(_)
         | EditorCommand::SetCadDisplayTier(_)
         | EditorCommand::SetAdaptiveQualityMode(_)
         | EditorCommand::SetRenderFeature { .. }

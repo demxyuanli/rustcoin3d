@@ -8,11 +8,14 @@ pub mod world;
 pub mod settings;
 pub mod background;
 pub mod scene_bridge;
+pub mod refinement;
 pub mod input_state;
 pub mod event_route;
 pub mod fps_tracker;
 
-pub use camera::{CameraController, ViewPreset};
+pub use camera::{
+    CAD_FRAME_MIN_RADIUS, CAD_VIEW_FIT_FACTOR, CameraController, StandardView, ViewPreset,
+};
 pub use import::{default_scene_loader, import_file, resolve_file_nodes};
 pub use engine::Engine;
 pub use event_route::{EventRouteOpts, EventRouteResult};
@@ -24,5 +27,12 @@ pub use gizmo_bind::{
 pub use viewport::{collect_stereo_eyes, ViewportCamera, ViewportCameraSet};
 pub use world::World;
 pub use scene_bridge::DynamicSurface;
+pub use refinement::{
+    apply_refined_spec, camera_from_node, layout_refinement_cameras, scene_light_direction,
+    scene_refinement_camera, GeometryRefinementRuntime, RefinementApplyOutcome, RefinementCamera,
+};
+pub use rc3d_core::geometry_spec::{
+    GeometrySpecRequestDocument, GeometrySpecResponseDocument,
+};
 pub use input_state::InputState;
 pub use fps_tracker::FpsTracker;

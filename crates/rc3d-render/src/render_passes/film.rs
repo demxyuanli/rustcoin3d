@@ -29,6 +29,7 @@ pub(super) fn encode_film(
     pass_vp: crate::viewport::ViewportRect,
     scene_pl: DepthModePipelines,
     use_ldr_fxaa: bool,
+    use_ldr_smaa: bool,
     use_ldr_film: bool,
     need_comp_film: bool,
 ) -> FilmEncodeResult {
@@ -119,7 +120,7 @@ pub(super) fn encode_film(
     let any_wireframe = ctx.visible.iter().any(|dc| dc.appearance().wants_full_edges());
     let any_feature_edges = ctx.visible.iter().any(|dc| dc.appearance().wants_edge_overlay());
     let solid_mode = any_filled;
-    let defer_line_overlays = use_ldr_fxaa && !need_comp_film;
+    let defer_line_overlays = (use_ldr_fxaa || use_ldr_smaa) && !need_comp_film;
 
     let hzb_need_max = !ctx.meshlet_indices.is_empty()
         && ctx
@@ -399,7 +400,19 @@ pub(super) fn encode_film(
     // Transparent pass: sorted draw calls with alpha blend pipeline.
     // Deferred until draw_call_mesh() wiring is complete.
 
-    if use_ldr_fxaa {
+    if use_ldr_smaa {
+        if let Some(edge_view) = renderer.gpu.smaa_edge_view.as_ref() {
+            pass_post::pass_smaa_ldr_to_swapchain(
+                &renderer.device,
+                &mut encoder,
+                &renderer.gpu.post_fx_pipelines,
+                renderer.gpu.ldr_shade_view.as_ref().expect("LDR shade view"),
+                edge_view,
+                view,
+                ctx.bg_color,
+            );
+        }
+    } else if use_ldr_fxaa {
         pass_post::pass_fxaa_ldr_to_swapchain(
             &renderer.device,
             &mut encoder,

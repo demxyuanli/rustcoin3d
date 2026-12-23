@@ -28,6 +28,7 @@ struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) texcoord: vec2<f32>,
+    @location(4) color: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -35,6 +36,7 @@ struct VertexOutput {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
 };
 
 @vertex
@@ -42,8 +44,15 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.clip_position = u.mvp * vec4<f32>(in.position, 1.0);
     out.world_pos = (u.model * vec4<f32>(in.position, 1.0)).xyz;
-    out.world_normal = normalize((u.model * vec4<f32>(in.normal, 0.0)).xyz);
+    let c0 = u.model[0].xyz;
+    let c1 = u.model[1].xyz;
+    let c2 = u.model[2].xyz;
+    let det = dot(c0, cross(c1, c2));
+    let adj_n = cross(c1, c2) * in.normal.x + cross(c2, c0) * in.normal.y + cross(c0, c1) * in.normal.z;
+    let sign = select(1.0, -1.0, det < 0.0);
+    out.world_normal = normalize(adj_n * sign);
     out.uv = in.texcoord;
+    out.color = in.color;
     return out;
 }
 
@@ -75,7 +84,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let ambient = ambient_strength * light_color * u.ambient_color.xyz;
         let diffuse = diff * light_color * u.diffuse_color.xyz;
         let specular = spec * light_color * u.specular_color.xyz;
-        return vec4<f32>(ambient + diffuse + specular, 1.0);
+        return vec4<f32>((ambient + diffuse + specular) * in.color.rgb, 1.0);
     }
 
     // General path: multiple / typed lights
@@ -113,5 +122,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let specular = spec * light_color * u.specular_color.xyz * intensity_scale;
         result += ambient + diffuse + specular;
     }
-    return vec4<f32>(result, 1.0);
+    return vec4<f32>(result * in.color.rgb, 1.0);
 }

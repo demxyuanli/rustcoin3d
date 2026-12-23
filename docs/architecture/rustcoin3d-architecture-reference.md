@@ -876,6 +876,7 @@ None. All interfaces are Rust-native via crate public APIs.
 | `rc3d-editor` | `Editor`, `EditorCommand` | Embeddable 3D editor widget |
 | `rc3d-shape` | `BRepStore`, geometry types, `MeshResult`, `write_brep`, boolean/heal/mesh functions | B-Rep processing (advanced use) |
 | `rc3d-io` | `import_file()`, per-format parse/write functions | File format conversion |
+| `rc3d-examples` | `scenes::{ExampleScene, build_pbr_showcase, build_rotating_cube, build_hello_scene, hsl_to_rgb}` | Reusable showcase scenes for downstream viewers |
 
 ### 11.3 Extension Points
 
@@ -886,7 +887,11 @@ None. All interfaces are Rust-native via crate public APIs.
 | `Custom(u16, Box<dyn CustomNodeData>)` | `rc3d-scene` + `NodeTypeRegistry` | User-registered custom node variants |
 | `pre_render_hook` | `rc3d-engine-api::Engine` | Pre-render callback |
 | `hud_text_hook` | `rc3d-engine-api::Engine` | Custom HUD overlay text |
-| `on_pick` / `on_pick_hit` | `rc3d-engine-api::Engine` | Node pick + face/edge `PickHit` |
+| `on_pick` / `on_pick_hit` | `rc3d-engine-api::Engine` | Node pick + face/edge `PickHit` (carries `face_id`) |
+| `pick_ray` / `Engine::ray_pick` / `Engine::pick_screen` | `rc3d-actions` / `rc3d-engine-api` | Headless CPU ray picking without window or renderer |
+| `CameraController::frame_aabb` / `set_standard_view` | `rc3d-engine-api` | CAD bounding-box framing and Top/Front/Iso view presets |
+| `Engine::render_to_image(_with_options)` | `rc3d-engine-api` | Offscreen capture at any aspect without mutating viewport or camera |
+| `Engine::set_standard_view` | `rc3d-engine-api` | String-named CAD standard view applied to active model camera |
 | `set_face_tint` / `set_edge_tint` | `SceneGraph` | HOOPS sub-entity color (cube `tri/2`, IFS `face_ids`) |
 | `Action` trait | `rc3d-actions` | Custom scene graph traversals |
 | `FieldMap::connect()` | `rc3d-fields` | Field propagation graphs for engines |

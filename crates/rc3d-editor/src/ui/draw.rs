@@ -15,7 +15,7 @@ use super::docks::{
 };
 use super::shell::{
     draw_close_prompt, draw_export3d_dialog, draw_scene_context_menu, draw_settings_panel,
-    draw_status_bar, flush_panel,
+    draw_snapshot_dialog, draw_status_bar, flush_panel,
 };
 
 pub(super) fn build_ui(
@@ -106,6 +106,9 @@ pub(super) fn build_ui(
 
     if chrome.export3d.is_some() {
         draw_export3d_dialog(ctx.ctx(), ui_ctx, chrome, &mut push);
+    }
+    if chrome.snapshot.is_some() {
+        draw_snapshot_dialog(ctx.ctx(), ui_ctx, chrome, &mut push);
     }
 
     if chrome.settings_open {

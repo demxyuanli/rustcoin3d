@@ -56,8 +56,8 @@ pub(super) fn apply(
         EditorCommand::ExportDiagnosticsJsonPath(path) => {
             export_diagnostics(engine, &path);
         }
-        EditorCommand::ExportScreenshot(path) => {
-            export_screenshot(engine, &path);
+        EditorCommand::ExportScreenshot { path, options } => {
+            export_screenshot(engine, &path, options);
         }
         EditorCommand::ExportHiddenLineSvg(path) => {
             if let Err(e) = engine.export_hidden_line_svg(&path) {
@@ -175,17 +175,12 @@ fn export_diagnostics(engine: &Engine, path: &Path) {
     }
 }
 
-fn export_screenshot(engine: &mut Engine, path: &Path) {
-    let Some(r) = engine.renderer.as_mut() else {
-        return;
-    };
-    let (w, h) = r.surface_size();
-    let (w, h, pixels) = r.render_to_image(
-        &engine.world.cached_draw_calls,
-        &engine.world.graph,
-        w.max(1),
-        h.max(1),
-    );
+fn export_screenshot(
+    engine: &mut Engine,
+    path: &Path,
+    options: rc3d_render::SnapshotOptions,
+) {
+    let (w, h, pixels) = engine.render_to_image_with_options(options);
     save_rgba_png(path, w, h, pixels);
 }
 

@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use rc3d_core::aabb::Aabb;
+use rc3d_core::geometry_spec::{GeometrySpecRequestDocument, GeometrySpecResponseDocument};
 use rc3d_core::math::{Mat4, Vec3};
 use rc3d_core::{DisplayMode, EngineResult, NodeId, VisualStyle, VisualStyleLibrary};
 use rc3d_gizmo::Gizmo;
@@ -17,11 +19,21 @@ type PickHitCallback = Box<dyn FnMut(&mut SceneGraph, &rc3d_actions::PickHit)>;
 type PanelMouseHook = Box<dyn Fn(f32, f32, u32, u32) -> bool>;
 
 use crate::background::BackgroundSettings;
-use crate::camera::{CameraController, ViewPreset};
+use crate::camera::{CameraController, StandardView, ViewPreset};
 use crate::fps_tracker::FpsTracker;
 use crate::overlay::OverlayViewport;
+use crate::refinement::{GeometryRefinementRuntime, RefinementApplyOutcome};
 use crate::viewport::ViewportCameraSet;
 use crate::world::World;
+
+fn reclaim_retired_spec_revisions(
+    runtime: &mut GeometryRefinementRuntime,
+    collector: &mut rc3d_render::RenderCollector,
+) {
+    for (spec_id, keep_revision) in runtime.take_retired_revisions() {
+        collector.retain_geometry_spec_revision(spec_id, keep_revision);
+    }
+}
 
 /// The main runtime facade: creates and manages all engine subsystems.
 ///
@@ -33,6 +45,8 @@ pub struct Engine {
     pub renderer: Option<Renderer>,
     pub controller: CameraController,
     pub viewport_cameras: ViewportCameraSet,
+    /// Runtime screen-space refinement loop for GeometrySpec-backed nodes.
+    pub geometry_refinement: GeometryRefinementRuntime,
     pub fps: FpsTracker,
 
     /// When true, requests a redraw on every `AboutToWait` event, even when
@@ -89,6 +103,29 @@ pub struct Engine {
     /// Independent overlay worlds composited after the main film (nav cube, etc.).
     pub overlay_viewports: Vec<OverlayViewport>,
     pub compositor: rc3d_render::CompositorGraph,
+    /// Timestamp of the previous camera smoothing step (frame pacing).
+    last_camera_advance: Option<std::time::Instant>,
+    /// Static-frame cache: whether the cached traversal output is reusable.
+    traversal_cache_valid: bool,
+    last_traversal_state_rev: u64,
+    last_traversal_hidden: HashSet<NodeId>,
+    last_traversal_materials_rev: u64,
+    last_traversal_display_mode: DisplayMode,
+    last_traversal_ghost: (bool, u32),
+    last_traversal_xray: bool,
+    last_traversal_collector_cache_rev: u64,
+    /// Cache key for stereo eye matrices: (graph ptr, graph state revision, width, height).
+    stereo_eyes_key: (usize, u64, u32, u32),
+    stereo_eyes_cache: Option<(
+        rc3d_scene::node_data::StereoMode,
+        Vec<rc3d_render::viewport::QuadViewEye>,
+    )>,
+    last_lod_camera_pos: Vec3,
+    /// Cache key for gizmo/selection sync: (graph ptr, graph state revision).
+    last_gizmo_sync_key: (usize, u64),
+    /// Cached MarkupElement text lines for the HUD, keyed by (graph ptr, state rev).
+    markup_text_key: (usize, u64),
+    markup_text_cache: Vec<String>,
 }
 
 impl Engine {
@@ -107,6 +144,7 @@ impl Engine {
             renderer: Some(renderer),
             controller,
             viewport_cameras: ViewportCameraSet::default(),
+            geometry_refinement: GeometryRefinementRuntime::new(),
             fps: FpsTracker::new(120),
             continuous_redraw: false,
             adaptive_control: AdaptiveControl::Disabled,
@@ -136,6 +174,37 @@ impl Engine {
             },
             overlay_viewports: Vec::new(),
             compositor: rc3d_render::CompositorGraph::identity(),
+            last_camera_advance: Some(std::time::Instant::now()),
+            traversal_cache_valid: false,
+            last_traversal_state_rev: u64::MAX,
+            last_traversal_hidden: HashSet::new(),
+            last_traversal_materials_rev: u64::MAX,
+            last_traversal_display_mode: DisplayMode::ShadedWithEdges,
+            last_traversal_ghost: (false, 0),
+            last_traversal_xray: false,
+            last_traversal_collector_cache_rev: u64::MAX,
+            stereo_eyes_key: (0, u64::MAX, 0, 0),
+            stereo_eyes_cache: None,
+            last_lod_camera_pos: Vec3::new(f32::NAN, f32::NAN, f32::NAN),
+            last_gizmo_sync_key: (0, u64::MAX),
+            markup_text_key: (0, u64::MAX),
+            markup_text_cache: Vec::new(),
+        }
+    }
+
+    /// Advance frame-rate independent camera smoothing and fly-to animations.
+    fn advance_camera_motion(&mut self) {
+        let now = std::time::Instant::now();
+        let dt = self
+            .last_camera_advance
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+        self.last_camera_advance = Some(now);
+        if dt <= 0.0 {
+            return;
+        }
+        self.controller.advance(dt);
+        for vc in &mut self.viewport_cameras.cameras {
+            vc.controller.advance(dt);
         }
     }
 
@@ -261,9 +330,11 @@ impl Engine {
     /// existing graph, use [`import`](Self::import) instead.
     pub fn load_scene(&mut self, graph: SceneGraph) {
         self.world.graph = graph;
+        self.geometry_refinement.clear();
         crate::import::resolve_file_nodes(&mut self.world.graph);
         self.world.collector.invalidate_mesh_cache();
         self.world.invalidate_caches(self.renderer.as_mut().unwrap());
+        self.traversal_cache_valid = false;
     }
 
     /// Mutable access to the scene graph.
@@ -292,6 +363,39 @@ impl Engine {
     /// Immutable access to the camera controller.
     pub fn camera(&self) -> &CameraController {
         &self.controller
+    }
+
+    /// Access the runtime GeometrySpec refinement loop bindings and settings.
+    pub fn geometry_refinement(&self) -> &GeometryRefinementRuntime {
+        &self.geometry_refinement
+    }
+
+    /// Mutable access to the runtime GeometrySpec refinement loop.
+    pub fn geometry_refinement_mut(&mut self) -> &mut GeometryRefinementRuntime {
+        &mut self.geometry_refinement
+    }
+
+    /// Take asynchronous refinement requests for dispatch to a worker thread,
+    /// IPC endpoint, or geometry kernel process.
+    pub fn take_refinement_requests(&mut self) -> Vec<GeometrySpecRequestDocument> {
+        self.geometry_refinement.take_requests()
+    }
+
+    /// Feed one refinement response back into the scene graph and reclaim the
+    /// superseded decoded revision from the render cache.
+    pub fn submit_refinement_response(
+        &mut self,
+        response: GeometrySpecResponseDocument,
+    ) -> RefinementApplyOutcome {
+        let outcome = self
+            .geometry_refinement
+            .submit_response(&mut self.world.graph, response);
+        self.reclaim_retired_spec_revisions();
+        outcome
+    }
+
+    fn reclaim_retired_spec_revisions(&mut self) {
+        reclaim_retired_spec_revisions(&mut self.geometry_refinement, &mut self.world.collector);
     }
 
     /// Set the viewport layout mode (Single, Quad, LeftRight, TopBottom).
@@ -504,6 +608,61 @@ impl Engine {
         self.controller.set_view_from_direction(from);
     }
 
+    /// Frame a world-space AABB on the active camera using the CAD fit factor.
+    /// Returns the new camera distance.
+    pub fn frame_aabb(&mut self, aabb: &Aabb) -> f32 {
+        if let Some(vc) = self.viewport_cameras.active_mut() {
+            return vc.controller.frame_aabb(aabb);
+        }
+        self.controller.frame_aabb(aabb)
+    }
+
+    /// Frame a world-space AABB with an explicit radius-to-distance multiplier.
+    pub fn frame_aabb_with_factor(&mut self, aabb: &Aabb, fit_factor: f32) -> f32 {
+        if let Some(vc) = self.viewport_cameras.active_mut() {
+            return vc.controller.frame_aabb_with_factor(aabb, fit_factor);
+        }
+        self.controller.frame_aabb_with_factor(aabb, fit_factor)
+    }
+
+    /// Frame the current scene bounds on the active camera.
+    /// Returns `false` when the scene has no finite geometry bounds.
+    pub fn frame_scene(&mut self) -> bool {
+        let Some(aabb) = rc3d_scene::GetBoundingBoxAction::compute_scene_aabb(&self.world.graph)
+        else {
+            return false;
+        };
+        self.frame_aabb(&aabb);
+        true
+    }
+
+    /// Apply a named CAD standard view preset (case-insensitive: `top`,
+    /// `bottom`, `front`, `back`, `left`, `right`, `iso`) and frame scene bounds.
+    pub fn set_standard_view(&mut self, view: &str) -> Result<(), String> {
+        let parsed = StandardView::from_name(view).ok_or_else(|| {
+            format!(
+                "standard view must be top, bottom, front, back, left, right, or iso, got '{view}'"
+            )
+        })?;
+        self.set_standard_view_preset(parsed);
+        Ok(())
+    }
+
+    /// Apply a typed CAD standard view preset and frame scene bounds.
+    pub fn set_standard_view_preset(&mut self, view: StandardView) {
+        let aabb = rc3d_scene::GetBoundingBoxAction::compute_scene_aabb(&self.world.graph);
+        if let Some(vc) = self.viewport_cameras.active_mut() {
+            vc.controller.set_standard_view(view, aabb.as_ref());
+            return;
+        }
+        self.controller.set_standard_view(view, aabb.as_ref());
+    }
+
+    /// Reset the active camera to the CAD iso view framed on the scene bounds.
+    pub fn reset_view(&mut self) {
+        self.set_standard_view_preset(StandardView::Iso);
+    }
+
     /// Orbit the active camera by yaw/pitch deltas (radians-scale, same as mouse orbit).
     pub fn orbit_view(&mut self, dx: f32, dy: f32) {
         if let Some(vc) = self.viewport_cameras.active_mut() {
@@ -535,6 +694,9 @@ impl Engine {
         &mut self,
         post_overlay: Option<&mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView)>,
     ) -> FrameStats {
+        // Advance smoothed camera input / fly-to animations before any camera
+        // node or overlay viewport is updated for this frame.
+        self.advance_camera_motion();
         // Extract pre-render hook to avoid borrow conflict with renderer
         let mut pre_hook = self.pre_render_hook.take();
         self.render_overlay_viewports();
@@ -556,10 +718,7 @@ impl Engine {
         // 3. Set materials on renderer (so shader lookups work during draw)
         renderer.set_materials(self.world.materials.clone());
 
-        // 4. Reset collector for this frame
         let dm = renderer.display_mode();
-        self.world.reset_collector(dm);
-        self.world.collector.set_hidden_nodes(&self.hidden_nodes);
 
         // 5. Update camera nodes from controller state
         let aspect = renderer
@@ -587,34 +746,106 @@ impl Engine {
         let layout = renderer.viewport_layout();
         self.viewport_cameras.update_all(&mut self.world.graph, layout);
 
-        // 5b. Update LOD levels based on camera distance
-        let lod_cam_pos = self.controller.eye_position();
-        self.world.graph.update_lod_levels(lod_cam_pos);
+        let graph_state_rev = self.world.graph.state_revision();
+        let graph_ptr = &self.world.graph as *const SceneGraph as usize;
+        let scene_changed = !self.traversal_cache_valid
+            || self.world.graph.has_any_dirty()
+            || graph_state_rev != self.last_traversal_state_rev;
 
-        // 6. Traverse scene graph to populate draw calls
-        self.world.traverse_all_roots();
-
-        // 7. (reserved for future use)
-
-        // 8. Collect markup overlay vertices (annotations, text, dimensions)
-        let markup_root = self.world.graph.roots().first().copied().unwrap_or_default();
-        renderer.collect_markup_vertices(&self.world.graph, markup_root);
-
-        // 9. Transfer light sets from collector to renderer
-        let light_sets = std::mem::take(&mut self.world.collector.light_sets);
-        renderer.set_light_sets(light_sets);
-        renderer.set_light_probe(
-            self.world.collector.light_probe_sh,
-            self.world.collector.light_probe_intensity,
+        // 5a. Screen-space refinement loop: camera change -> GeometrySpecRequest
+        // -> geometry-side adapter -> new GeometrySpec written back to the node.
+        // Skip camera collection entirely when no node is bound to the runtime.
+        if self.geometry_refinement.binding_count() > 0 {
+            let refinement_cameras = crate::refinement::layout_refinement_cameras(
+                &self.world.graph,
+                layout,
+                &self.viewport_cameras,
+            );
+            if !refinement_cameras.is_empty() {
+                let quality_scale = if renderer.adaptive_is_low() { 2.0 } else { 1.0 };
+                self.geometry_refinement.update_frame_multi(
+                    &mut self.world.graph,
+                    &refinement_cameras,
+                    quality_scale,
+                );
+            }
+        }
+        reclaim_retired_spec_revisions(
+            &mut self.geometry_refinement,
+            &mut self.world.collector,
         );
 
-        // 9b. Collect section planes from scene graph
-        let mut section_action = SectionPlaneAction::new();
-        let roots: Vec<NodeId> = self.world.graph.roots().to_vec();
-        for &root in &roots {
-            section_action.apply(&self.world.graph, root);
+        // 5b. Update LOD levels based on camera distance. LOD selection only
+        // changes when the graph or the camera eye moved; avoid walking the
+        // whole tree on static frames.
+        let lod_cam_pos = self.controller.eye_position();
+        if scene_changed || lod_cam_pos != self.last_lod_camera_pos {
+            self.last_lod_camera_pos = lod_cam_pos;
+            self.world.graph.update_lod_levels(lod_cam_pos);
         }
-        renderer.set_clip_planes(section_action.planes, section_action.cap_tints);
+
+        // Stereo eyes are resolved before traversal so the static-frame fast path
+        // can stay conservative for multi-view rendering. Cache by graph revision
+        // and surface extent (aspect affects eye frusta).
+        let (sw, sh) = (renderer.config.width, renderer.config.height);
+        let stereo_key = (graph_ptr, self.world.graph.state_revision(), sw, sh);
+        let stereo_eyes = if quad_pack {
+            None
+        } else {
+            if stereo_key != self.stereo_eyes_key {
+                self.stereo_eyes_key = stereo_key;
+                self.stereo_eyes_cache =
+                    crate::viewport::collect_stereo_eyes(&self.world.graph, sw, sh);
+            }
+            self.stereo_eyes_cache.clone()
+        };
+        let stereo_pack = stereo_eyes.is_some();
+
+        // Static-frame fast path: when nothing can change the traversal output,
+        // reuse cached draw calls and skip reset/traverse/markup/section/light work.
+        let static_skip = !quad_pack
+            && !stereo_pack
+            && self.traversal_cache_valid
+            && !self.world.graph.has_any_dirty()
+            && self.world.graph.state_revision() == self.last_traversal_state_rev
+            && self.hidden_nodes == self.last_traversal_hidden
+            && self.world.materials.state_id() == self.last_traversal_materials_rev
+            && dm == self.last_traversal_display_mode
+            && renderer.ghost_unselected == self.last_traversal_ghost.0
+            && renderer.ghost_opacity.to_bits() == self.last_traversal_ghost.1
+            && renderer.xray_mode == self.last_traversal_xray
+            && self.world.collector.cache_revision() == self.last_traversal_collector_cache_rev;
+
+        if !static_skip {
+            // 4. Reset collector for this frame
+            self.world.reset_collector(dm);
+            self.world.collector.set_hidden_nodes(&self.hidden_nodes);
+
+            // 6. Traverse scene graph to populate draw calls
+            self.world.traverse_all_roots();
+
+            // 7. (reserved for future use)
+
+            // 8. Collect markup overlay vertices (annotations, text, dimensions)
+            let markup_root = self.world.graph.roots().first().copied().unwrap_or_default();
+            renderer.collect_markup_vertices(&self.world.graph, markup_root);
+
+            // 9. Transfer light sets from collector to renderer
+            let light_sets = std::mem::take(&mut self.world.collector.light_sets);
+            renderer.set_light_sets(light_sets);
+            renderer.set_light_probe(
+                self.world.collector.light_probe_sh,
+                self.world.collector.light_probe_intensity,
+            );
+
+            // 9b. Collect section planes from scene graph
+            let mut section_action = SectionPlaneAction::new();
+            let roots: Vec<NodeId> = self.world.graph.roots().to_vec();
+            for &root in &roots {
+                section_action.apply(&self.world.graph, root);
+            }
+            renderer.set_clip_planes(section_action.planes, section_action.cap_tints);
+        }
 
         // 10. Fallback: if traversal found no camera, apply a default projection.
         // Without this, the collector stays at IDENTITY and nothing renders.
@@ -626,38 +857,51 @@ impl Engine {
             self.world.collector.camera_pos = Vec3::new(0.0, 2.0, 8.0);
         }
 
-        // 11. Apply camera matrices to draw calls (single-view path only)
-        let (sw, sh) = (renderer.config.width, renderer.config.height);
-        let stereo_eyes = if quad_pack {
-            None
-        } else {
-            crate::viewport::collect_stereo_eyes(&self.world.graph, sw, sh)
-        };
-        let stereo_pack = stereo_eyes.is_some();
-        if !quad_pack && !stereo_pack {
-            rc3d_render::render_action::apply_world_camera(
+        if !static_skip {
+            // 11. Apply camera matrices to draw calls (single-view path only)
+            if !quad_pack && !stereo_pack {
+                rc3d_render::render_action::apply_world_camera(
+                    &mut self.world.collector.draw_calls,
+                    self.world.collector.view_matrix,
+                    self.world.collector.projection_matrix,
+                    self.world.collector.camera_pos,
+                );
+            }
+
+            rc3d_render::apply_ghost_unselected(
                 &mut self.world.collector.draw_calls,
-                self.world.collector.view_matrix,
-                self.world.collector.projection_matrix,
-                self.world.collector.camera_pos,
+                renderer.ghost_unselected,
+                renderer.ghost_opacity,
             );
+            rc3d_render::apply_xray(
+                &mut self.world.collector.draw_calls,
+                renderer.xray_mode,
+                rc3d_render::XRAY_FILL_OPACITY,
+            );
+
+            // 10. Cache draw calls for static-frame fast path
+            // Swap the buffers instead of deep-cloning the draw list every frame;
+            // the collector's old vector (with its allocation) is reused next frame.
+            std::mem::swap(
+                &mut self.world.cached_draw_calls,
+                &mut self.world.collector.draw_calls,
+            );
+            self.world.collector.draw_calls.clear();
+            self.world.cached_effect_commands = self.world.collector.effect_commands.clone();
+            // Clear stale dirty flags after full traversal
+            rc3d_render::dirty_flags::clear_all_dirty_flags(&mut self.world.graph);
+            self.traversal_cache_valid = true;
+            self.last_traversal_state_rev = self.world.graph.state_revision();
+            self.last_traversal_hidden.clone_from(&self.hidden_nodes);
+            self.last_traversal_materials_rev = self.world.materials.state_id();
+            self.last_traversal_display_mode = dm;
+            self.last_traversal_ghost = (renderer.ghost_unselected, renderer.ghost_opacity.to_bits());
+            self.last_traversal_xray = renderer.xray_mode;
+            self.last_traversal_collector_cache_rev = self.world.collector.cache_revision();
+        } else {
+            // Replay cached effect commands (taken by renderer each frame).
+            self.world.collector.effect_commands = self.world.cached_effect_commands.clone();
         }
-
-        rc3d_render::apply_ghost_unselected(
-            &mut self.world.collector.draw_calls,
-            renderer.ghost_unselected,
-            renderer.ghost_opacity,
-        );
-        rc3d_render::apply_xray(
-            &mut self.world.collector.draw_calls,
-            renderer.xray_mode,
-            rc3d_render::XRAY_FILL_OPACITY,
-        );
-
-        // 10. Cache draw calls for static-frame fast path
-        self.world.cached_draw_calls = self.world.collector.draw_calls.clone();
-        // Clear stale dirty flags after full traversal
-        rc3d_render::dirty_flags::clear_all_dirty_flags(&mut self.world.graph);
 
         // 11. Send effect commands to renderer (annotation labels are projected in render pass)
         let effect_cmds = std::mem::take(&mut self.world.collector.effect_commands);
@@ -672,7 +916,11 @@ impl Engine {
             h(renderer);
         }
 
-        crate::gizmo_bind::sync_gizmo_from_selection(&mut self.gizmo, &self.world.graph);
+        let gizmo_sync_key = (graph_ptr, self.world.graph.state_revision());
+        if gizmo_sync_key != self.last_gizmo_sync_key {
+            self.last_gizmo_sync_key = gizmo_sync_key;
+            crate::gizmo_bind::sync_gizmo_from_selection(&mut self.gizmo, &self.world.graph);
+        }
         renderer.gizmo_line_batches.clear();
         if self.gizmo.visible {
             renderer.gizmo_line_batches = self.gizmo.generate_lines();
@@ -681,7 +929,12 @@ impl Engine {
             .gizmo_line_batches
             .extend(self.overlay_line_batches.iter().cloned());
 
-        renderer.update_cube_cameras(&self.world.graph, &self.world.cached_draw_calls);
+        renderer.update_cube_cameras_for_revision(
+            &self.world.graph,
+            &self.world.cached_draw_calls,
+            self.world.graph.state_revision(),
+        );
+        renderer.set_scene_input_static(static_skip);
 
         // 15. Render using cached draw calls for consistent state
         let stats = if quad_pack {
@@ -732,7 +985,12 @@ impl Engine {
         if renderer.enable_wboit {
             mode_name.push_str(" | WBOIT");
         }
-        let markup_text = renderer.collect_markup_text(&self.world.graph);
+        let markup_key = (graph_ptr, self.world.graph.state_revision());
+        if markup_key != self.markup_text_key {
+            self.markup_text_key = markup_key;
+            self.markup_text_cache = renderer.collect_markup_text(&self.world.graph);
+        }
+        let markup_text = self.markup_text_cache.clone();
         if !markup_text.is_empty() {
             mode_name.push('\n');
             mode_name.push_str(&markup_text.join("\n"));
@@ -868,6 +1126,76 @@ impl Engine {
     /// Mutable access to the world for advanced use.
     pub fn world_mut(&mut self) -> &mut World {
         &mut self.world
+    }
+
+    /// Render the current scene to an offscreen RGBA8 image at `width` x
+    /// `height` without changing the main viewport size or camera projection.
+    ///
+    /// The draw calls keep their main-view aspect; `Renderer::render_to_image`
+    /// scales the clip-space X axis to the capture aspect when they differ.
+    pub fn render_to_image(&mut self, width: u32, height: u32) -> (u32, u32, Vec<u8>) {
+        if self.renderer.is_none() {
+            return (0, 0, Vec::new());
+        }
+        self.render();
+        let renderer = self.renderer.as_mut().expect("renderer initialized");
+        renderer.render_to_image(
+            &self.world.cached_draw_calls,
+            &self.world.graph,
+            width,
+            height,
+        )
+    }
+
+    /// Render an offscreen snapshot with snapshot options (keep-ratio,
+    /// supersampling) without changing the main viewport size or camera
+    /// projection.
+    pub fn render_to_image_with_options(
+        &mut self,
+        options: rc3d_render::SnapshotOptions,
+    ) -> (u32, u32, Vec<u8>) {
+        if self.renderer.is_none() {
+            return (0, 0, Vec::new());
+        }
+        self.render();
+        let renderer = self.renderer.as_mut().expect("renderer initialized");
+        renderer.render_to_image_with_options(
+            &self.world.cached_draw_calls,
+            &self.world.graph,
+            options,
+        )
+    }
+
+    /// Headless ray pick against the scene graph at a window pixel, without
+    /// invoking selection callbacks or changing selection state.
+    pub fn pick_screen(
+        &self,
+        screen_x: f32,
+        screen_y: f32,
+        width: u32,
+        height: u32,
+    ) -> Option<rc3d_actions::PickHit> {
+        let (lx, ly, vw, vh, view, proj) =
+            self.pointer_pick_frame(screen_x, screen_y, width, height)?;
+        let ray = rc3d_actions::Ray::from_screen_point(lx, ly, vw, vh, view, proj);
+        rc3d_actions::pick_ray_nearest(&self.world.graph, ray, self.pick_mode)
+    }
+
+    /// Headless world-space ray pick returning all hits sorted front-to-back.
+    /// Hits carry the resolved CAD `face_id` alongside `face_index`.
+    pub fn ray_pick(&self, origin: Vec3, direction: Vec3) -> Vec<rc3d_actions::PickHit> {
+        let ray = rc3d_actions::Ray::new(origin, direction);
+        rc3d_actions::pick_ray(&self.world.graph, ray, self.pick_mode)
+    }
+
+    /// Headless world-space ray pick returning the nearest hit.
+    pub fn ray_pick_nearest(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+    ) -> Option<rc3d_actions::PickHit> {
+        let ray = rc3d_actions::Ray::new(origin, direction);
+        rc3d_actions::pick_ray_nearest(&self.world.graph, ray, self.pick_mode)
     }
 
     /// Ray-pick at a window pixel and invoke [`Self::on_pick`] on the nearest hit.

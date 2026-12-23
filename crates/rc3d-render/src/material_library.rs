@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rc3d_scene::MaterialNode;
 
@@ -20,12 +21,18 @@ pub struct MaterialEntry {
 /// Materials are referenced by name (from import) or by MaterialId.
 /// Bind groups are pre-built and cached, avoiding per-frame creation
 /// for materials that reuse the same textures.
+///
+/// The backing maps live behind `Arc` with copy-on-write on mutation, so
+/// cloning the library (renderer hand-off, per-frame collector reset, overlay
+/// viewports) is an O(1) refcount bump instead of deep-cloning every material.
 #[derive(Clone, Default)]
 pub struct MaterialLibrary {
-    entries: HashMap<String, MaterialEntry>,
-    id_to_name: HashMap<MaterialId, String>,
-    name_to_id: HashMap<String, MaterialId>,
+    entries: Arc<HashMap<String, MaterialEntry>>,
+    id_to_name: Arc<HashMap<MaterialId, String>>,
+    name_to_id: Arc<HashMap<String, MaterialId>>,
     next_id: u32,
+    /// Monotonic revision bumped whenever materials change.
+    revision: u64,
     /// Bind group layout reference (set during initialization).
     material_bgl: Option<wgpu::BindGroupLayout>,
 }
@@ -33,12 +40,27 @@ pub struct MaterialLibrary {
 impl MaterialLibrary {
     pub fn new() -> Self {
         Self {
-            entries: HashMap::new(),
-            id_to_name: HashMap::new(),
-            name_to_id: HashMap::new(),
+            entries: Arc::new(HashMap::new()),
+            id_to_name: Arc::new(HashMap::new()),
+            name_to_id: Arc::new(HashMap::new()),
             next_id: 1,
+            revision: 0,
             material_bgl: None,
         }
+    }
+
+    /// Revision of material data; changes when any material is inserted/updated.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Opaque state identifier combining the mutation revision with the
+    /// backing map pointer, so replacing the library also invalidates caches.
+    #[inline]
+    pub fn state_id(&self) -> u64 {
+        let ptr = Arc::as_ptr(&self.entries) as usize as u64;
+        ptr.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.revision.wrapping_mul(0xBF58_476D_1CE4_E5B9)
     }
 
     /// Set the bind group layout used for material textures.
@@ -49,18 +71,20 @@ impl MaterialLibrary {
     /// Insert or update a material by name. Returns the MaterialId.
     /// Invalidates any cached bind group for this material.
     pub fn insert(&mut self, name: impl Into<String>, material: MaterialNode) -> MaterialId {
+        self.revision = self.revision.wrapping_add(1);
         let name = name.into();
         if let Some(&id) = self.name_to_id.get(&name) {
-            let entry = self.entries.get_mut(&name).unwrap();
+            let entries = Arc::make_mut(&mut self.entries);
+            let entry = entries.get_mut(&name).unwrap();
             entry.material = material;
             entry.bind_group = None; // Invalidate cache
             id
         } else {
             let id = MaterialId(self.next_id);
             self.next_id += 1;
-            self.name_to_id.insert(name.clone(), id);
-            self.id_to_name.insert(id, name.clone());
-            self.entries.insert(name, MaterialEntry {
+            Arc::make_mut(&mut self.name_to_id).insert(name.clone(), id);
+            Arc::make_mut(&mut self.id_to_name).insert(id, name.clone());
+            Arc::make_mut(&mut self.entries).insert(name, MaterialEntry {
                 material,
                 bind_group: None,
             });
@@ -145,7 +169,7 @@ impl MaterialLibrary {
             device, bgl, albedo_handle, normal_handle, mr_handle, emissive_handle, occlusion_handle,
         );
 
-        if let Some(entry) = self.entries.get_mut(&name) {
+        if let Some(entry) = Arc::make_mut(&mut self.entries).get_mut(&name) {
             entry.bind_group = Some(bg.clone());
             true
         } else {
@@ -168,7 +192,7 @@ impl MaterialLibrary {
 
     /// Invalidate all cached bind groups (e.g. on device reset).
     pub fn invalidate_bind_groups(&mut self) {
-        for entry in self.entries.values_mut() {
+        for entry in Arc::make_mut(&mut self.entries).values_mut() {
             entry.bind_group = None;
         }
     }

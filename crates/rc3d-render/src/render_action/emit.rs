@@ -5,12 +5,14 @@ impl RenderCollector {
         indices: Arc<Vec<u32>>,
         edge_feature: Arc<Vec<[f32; 3]>>,
         edge_full: Arc<Vec<[f32; 3]>>,
+        edge_silhouette: Arc<Vec<[f32; 3]>>,
         local_aabb: rc3d_core::Aabb,
         meshlet_data: Option<Arc<rc3d_mesh::MeshletData>>,
         groups: &[rc3d_scene::FaceMaterialGroup],
         palette: &[rc3d_scene::MaterialNode],
         selected: bool,
         node_type_label: &str,
+        fidelity: GeometryFidelity,
     ) {
         if groups.is_empty() {
             self.emit_draw_call_with_cached_aabb(
@@ -18,10 +20,12 @@ impl RenderCollector {
                 Some(indices),
                 edge_feature,
                 edge_full,
+                edge_silhouette,
                 local_aabb,
                 meshlet_data,
                 selected,
                 node_type_label,
+                fidelity,
             );
             return;
         }
@@ -49,20 +53,32 @@ impl RenderCollector {
             } else {
                 self.state.set_material(saved.clone());
             }
-            let (feat, full, meshlets) = if i == 0 {
-                (edge_feature.clone(), edge_full.clone(), None)
+            let (feat, full, sil, meshlets) = if i == 0 {
+                (
+                    edge_feature.clone(),
+                    edge_full.clone(),
+                    edge_silhouette.clone(),
+                    None,
+                )
             } else {
-                (empty_edges.clone(), empty_edges.clone(), None)
+                (
+                    empty_edges.clone(),
+                    empty_edges.clone(),
+                    empty_edges.clone(),
+                    None,
+                )
             };
             self.emit_draw_call_with_cached_aabb(
                 vertices.clone(),
                 Some(indices.clone()),
                 feat,
                 full,
+                sil,
                 local_aabb.clone(),
                 meshlets,
                 selected,
                 node_type_label,
+                fidelity,
             );
             if let Some(dc) = self.draw_calls.last_mut() {
                 dc.index_first = group.start;
@@ -84,57 +100,46 @@ impl RenderCollector {
         match self.mesh_cache.entry(key) {
             Entry::Occupied(_) => {}
             Entry::Vacant(vacant) => {
-                let mut mesh = build_mesh();
+                let fidelity = GeometryFidelity::procedural_mesh();
+                let mesh = build_mesh();
                 if mesh.positions.is_empty() {
-                    vacant.insert((
-                        Arc::new(Vec::new()),
-                        Arc::new(Vec::new()),
-                        Arc::new(Vec::new()),
-                        Arc::new(Vec::new()),
-                        rc3d_core::Aabb::empty(),
-                        None,
-                    ));
+                    vacant.insert(CachedShapeData::empty(fidelity));
                     return;
                 }
-                mesh.compute_tangents();
-                let (phong_verts, indices) = mesh.phong_buffers();
-                let edge_feature = mesh.edge_line_positions_feature(
-                    feature_crease_angle(),
-                );
-                let edge_full = mesh.edge_line_positions();
-                let local_aabb = mesh.bounding_box();
-                let vertices: Vec<Vertex> = phong_verts
-                    .iter()
-                    .map(|v| Vertex {
-                        position: [v[0], v[1], v[2]],
-                        normal: [v[3], v[4], v[5]],
-                        texcoord: [v[6], v[7]],
-                        tangent: [v[8], v[9], v[10], v[11]],
-                    })
-                    .collect();
-                vacant.insert((
-                    Arc::new(vertices),
-                    Arc::new(indices),
-                    Arc::new(edge_feature),
-                    Arc::new(edge_full),
-                    local_aabb,
-                    None,
-                ));
+                let options = rc3d_mesh::fidelity::MeshSpecOptions {
+                    feature_crease_angle_deg: feature_crease_angle(),
+                    ..Default::default()
+                };
+                let spec = rc3d_mesh::fidelity::mesh_to_geometry_spec(&mesh, fidelity, &options);
+                let geometry = crate::spec_adapter::decode_geometry_spec(&spec);
+                vacant.insert(CachedShapeData {
+                    vertices: geometry.vertices,
+                    indices: geometry.indices,
+                    edge_feature: geometry.edge_feature,
+                    edge_full: geometry.edge_full,
+                    edge_silhouette: geometry.edge_silhouette,
+                    local_aabb: geometry.local_aabb,
+                    meshlet_data: None,
+                    fidelity: geometry.fidelity,
+                });
             }
         }
 
-        if let Some((vertices, indices, edge_feature, edge_full, local_aabb, meshlet_data)) = self.mesh_cache.get(&key) {
-            let edge_feature = clamp_edge_positions(Arc::clone(edge_feature));
-            let edge_full = clamp_edge_positions(Arc::clone(edge_full));
+        if let Some(cached) = self.mesh_cache.get(&key).cloned() {
+            let edge_feature = clamp_edge_positions(cached.edge_feature);
+            let edge_full = clamp_edge_positions(cached.edge_full);
+            let edge_silhouette = clamp_edge_positions(cached.edge_silhouette);
             self.emit_draw_call_with_cached_aabb(
-                Arc::clone(vertices),
-                Some(Arc::clone(indices)),
+                cached.vertices,
+                Some(cached.indices),
                 edge_feature,
                 edge_full,
-                local_aabb.clone(),
-                meshlet_data.clone(),
+                edge_silhouette,
+                cached.local_aabb,
+                cached.meshlet_data,
                 selected,
                 node_type_label,
+                cached.fidelity,
             );
         }
     }
@@ -145,43 +150,64 @@ impl RenderCollector {
         rc3d_core::utils::math::safe_normalize(cam_local, Vec3::Z)
     }
 
+    /// Resolve overlay edges from fidelity metadata only.
+    ///
+    /// The renderer never checks whether geometry originated from B-Rep or a
+    /// mesh: `GeometryFidelity::resolve_edge_style` maps the requested style to
+    /// provider edges, provider wireframe edges, mesh-derived lines, or none.
     fn overlay_edge_positions(
         &self,
         feature: &Arc<Vec<[f32; 3]>>,
+        wireframe: &Arc<Vec<[f32; 3]>>,
+        silhouette: &Arc<Vec<[f32; 3]>>,
         vertices: &Arc<Vec<Vertex>>,
         indices: Option<&Arc<Vec<u32>>>,
+        fidelity: GeometryFidelity,
     ) -> Arc<Vec<[f32; 3]>> {
         let style = self.state.appearance().edges;
-        if !matches!(
-            style,
-            EdgeStyle::Silhouette | EdgeStyle::Perimeter | EdgeStyle::Hard | EdgeStyle::Adjacent
-        ) {
-            return Arc::clone(feature);
-        }
-        let positions: Vec<Vec3> = vertices.iter().map(|v| Vec3::from_array(v.position)).collect();
-        // Phong buffers split corners; weld by position so shared edges are visible.
-        let soup = match indices {
-            Some(idx) if idx.len() >= 3 => {
-                let mut tris = Vec::with_capacity(idx.len());
-                for tri in idx.chunks_exact(3) {
-                    tris.push(positions[tri[0] as usize]);
-                    tris.push(positions[tri[1] as usize]);
-                    tris.push(positions[tri[2] as usize]);
+        match fidelity.resolve_edge_style_with_silhouette(style, !silhouette.is_empty()) {
+            EdgeOverlaySource::None => Arc::new(Vec::new()),
+            EdgeOverlaySource::ProviderEdges => Arc::clone(feature),
+            EdgeOverlaySource::ProviderWireEdges => Arc::clone(wireframe),
+            EdgeOverlaySource::ProviderSilhouetteEdges => Arc::clone(silhouette),
+            EdgeOverlaySource::MeshDerived(kind) => {
+                if vertices.is_empty() {
+                    return Arc::new(Vec::new());
                 }
-                tris
+                let positions: Vec<Vec3> =
+                    vertices.iter().map(|v| Vec3::from_array(v.position)).collect();
+                // Phong buffers split corners; weld by position so shared edges are visible.
+                let soup = match indices {
+                    Some(idx) if idx.len() >= 3 => {
+                        let mut tris = Vec::with_capacity(idx.len());
+                        for tri in idx.chunks_exact(3) {
+                            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                            if a < positions.len() && b < positions.len() && c < positions.len() {
+                                tris.push(positions[a]);
+                                tris.push(positions[b]);
+                                tris.push(positions[c]);
+                            }
+                        }
+                        tris
+                    }
+                    _ => positions,
+                };
+                if soup.len() < 3 {
+                    return Arc::new(Vec::new());
+                }
+                let mesh = rc3d_mesh::TriangleMesh::from_tris(&soup);
+                let crease = feature_crease_angle();
+                let lines = match kind {
+                    MeshEdgeDerive::Silhouette => {
+                        mesh.edge_line_positions_silhouette(self.local_view_dir())
+                    }
+                    MeshEdgeDerive::Perimeter => mesh.edge_line_positions_perimeter(),
+                    MeshEdgeDerive::Hard => mesh.edge_line_positions_hard(crease),
+                    MeshEdgeDerive::Adjacent => mesh.edge_line_positions_adjacent(crease),
+                };
+                Arc::new(lines)
             }
-            _ => positions,
-        };
-        let mesh = rc3d_mesh::TriangleMesh::from_tris(&soup);
-        let crease = feature_crease_angle();
-        let lines = match style {
-            EdgeStyle::Silhouette => mesh.edge_line_positions_silhouette(self.local_view_dir()),
-            EdgeStyle::Perimeter => mesh.edge_line_positions_perimeter(),
-            EdgeStyle::Hard => mesh.edge_line_positions_hard(crease),
-            EdgeStyle::Adjacent => mesh.edge_line_positions_adjacent(crease),
-            _ => return Arc::clone(feature),
-        };
-        Arc::new(lines)
+        }
     }
 
     fn emit_draw_call_with_cached_aabb(
@@ -190,13 +216,21 @@ impl RenderCollector {
         indices: Option<Arc<Vec<u32>>>,
         edge_positions: Arc<Vec<[f32; 3]>>,
         wireframe_edge_positions: Arc<Vec<[f32; 3]>>,
+        silhouette_edge_positions: Arc<Vec<[f32; 3]>>,
         local_aabb: rc3d_core::Aabb,
         meshlet_data: Option<Arc<rc3d_mesh::MeshletData>>,
         selected: bool,
         node_type_label: &str,
+        fidelity: GeometryFidelity,
     ) {
-        let edge_positions =
-            self.overlay_edge_positions(&edge_positions, &vertices, indices.as_ref());
+        let edge_positions = self.overlay_edge_positions(
+            &edge_positions,
+            &wireframe_edge_positions,
+            &silhouette_edge_positions,
+            &vertices,
+            indices.as_ref(),
+            fidelity,
+        );
         let model = self.state.model_matrix();
         let mvp = self.state.projection_matrix() * self.state.view_matrix() * model;
         let mat = self.state.material();
@@ -231,27 +265,12 @@ impl RenderCollector {
             roughness: mat.roughness,
             anisotropic: mat.anisotropic,
             opacity: mat.opacity,
-            albedo_path: mat
-                .albedo_texture
-                .as_ref()
-                .map(|s| Arc::from(s.as_str())),
-            normal_path: mat
-                .normal_texture
-                .as_ref()
-                .map(|s| Arc::from(s.as_str())),
+            albedo_path: mat.albedo_texture.clone(),
+            normal_path: mat.normal_texture.clone(),
             emissive_color: mat.emissive_color,
-            emissive_path: mat
-                .emissive_texture
-                .as_ref()
-                .map(|s| Arc::from(s.as_str())),
-            metallic_roughness_path: mat
-                .metallic_roughness_texture
-                .as_ref()
-                .map(|s| Arc::from(s.as_str())),
-            occlusion_path: mat
-                .occlusion_texture
-                .as_ref()
-                .map(|s| Arc::from(s.as_str())),
+            emissive_path: mat.emissive_texture.clone(),
+            metallic_roughness_path: mat.metallic_roughness_texture.clone(),
+            occlusion_path: mat.occlusion_texture.clone(),
             alpha_mode: mat.alpha_mode,
             alpha_cutoff: mat.alpha_cutoff,
             double_sided: mat.double_sided,
@@ -270,7 +289,7 @@ impl RenderCollector {
             toon_steps: mat.toon_steps,
             visualize_normals: mat.visualize_normals,
             visualize_depth: mat.visualize_depth,
-            custom_wgsl: mat.custom_wgsl.as_ref().map(|s| Arc::from(s.as_str())),
+            custom_wgsl: mat.custom_wgsl.clone(),
             custom_uniforms: mat.custom_uniforms,
             aabb,
             display_mode: self.state.appearance().to_display_mode(),
@@ -280,6 +299,7 @@ impl RenderCollector {
             overlay_color: None,
             mesh_hash: None,
             meshlet_data,
+            fidelity,
             projection_orthographic: self.projection_orthographic,
             depth_reversed_z: rc3d_core::depth_reversed_z_from_projection(
                 self.state.projection_matrix(),
@@ -342,23 +362,31 @@ impl RenderCollector {
                         normal: nrm,
                         texcoord: uv,
                         tangent: tan,
+                        color: [1.0; 4],
                     });
                 }
-                vacant.insert((
-                    Arc::new(vertices),
-                    Arc::new(batch.indices.clone()),
-                    Arc::new(Vec::new()),
-                    Arc::new(Vec::new()),
+                let has_authored_normals =
+                    !batch.normals.is_empty() && batch.normals.len() == batch.positions.len();
+                vacant.insert(CachedShapeData {
+                    vertices: Arc::new(vertices),
+                    indices: Arc::new(batch.indices.clone()),
+                    edge_feature: Arc::new(Vec::new()),
+                    edge_full: Arc::new(Vec::new()),
+                    edge_silhouette: Arc::new(Vec::new()),
                     local_aabb,
-                    None,
-                ));
+                    meshlet_data: None,
+                    fidelity: GeometryFidelity::imported_mesh(has_authored_normals),
+                });
             }
         }
-        let Some((vertices, indices, edge_feature, edge_full, _mesh_aabb, _)) =
-            self.mesh_cache.get(&key).cloned()
-        else {
+        let Some(cached) = self.mesh_cache.get(&key).cloned() else {
             return;
         };
+        let vertices = cached.vertices;
+        let indices = cached.indices;
+        let edge_feature = cached.edge_feature;
+        let edge_full = cached.edge_full;
+        let fidelity = cached.fidelity;
         let parent = self.state.model_matrix();
         let view = self.state.view_matrix();
         let proj = self.state.projection_matrix();
@@ -421,15 +449,12 @@ impl RenderCollector {
                 roughness: mat.roughness,
                 anisotropic: mat.anisotropic,
                 opacity,
-                albedo_path: mat.albedo_texture.as_ref().map(|s| Arc::from(s.as_str())),
-                normal_path: mat.normal_texture.as_ref().map(|s| Arc::from(s.as_str())),
+                albedo_path: mat.albedo_texture.clone(),
+                normal_path: mat.normal_texture.clone(),
                 emissive_color: mat.emissive_color,
-                emissive_path: mat.emissive_texture.as_ref().map(|s| Arc::from(s.as_str())),
-                metallic_roughness_path: mat
-                    .metallic_roughness_texture
-                    .as_ref()
-                    .map(|s| Arc::from(s.as_str())),
-                occlusion_path: mat.occlusion_texture.as_ref().map(|s| Arc::from(s.as_str())),
+                emissive_path: mat.emissive_texture.clone(),
+                metallic_roughness_path: mat.metallic_roughness_texture.clone(),
+                occlusion_path: mat.occlusion_texture.clone(),
                 alpha_mode: mat.alpha_mode,
                 alpha_cutoff: mat.alpha_cutoff,
                 double_sided: mat.double_sided,
@@ -448,7 +473,7 @@ impl RenderCollector {
                 toon_steps: mat.toon_steps,
                 visualize_normals: mat.visualize_normals,
                 visualize_depth: mat.visualize_depth,
-                custom_wgsl: mat.custom_wgsl.as_ref().map(|s| Arc::from(s.as_str())),
+                custom_wgsl: mat.custom_wgsl.clone(),
                 custom_uniforms: mat.custom_uniforms,
                 aabb,
                 display_mode: appearance.to_display_mode(),
@@ -458,6 +483,7 @@ impl RenderCollector {
                 overlay_color: None,
                 mesh_hash: None,
                 meshlet_data: None,
+                fidelity,
                 projection_orthographic: self.projection_orthographic,
                 depth_reversed_z: depth_rev,
                 is_overlay: self.inside_annotation,
@@ -483,6 +509,7 @@ impl RenderCollector {
         edge_wireframe: Vec<[f32; 3]>,
         selected: bool,
         node_type_label: &str,
+        fidelity: GeometryFidelity,
     ) {
         let local_aabb = if vertices.is_empty() {
             rc3d_core::Aabb::empty()
@@ -500,10 +527,12 @@ impl RenderCollector {
             indices.map(Arc::new),
             Arc::new(edge_feature),
             Arc::new(edge_wireframe),
+            Arc::new(Vec::new()),
             local_aabb,
             None,
             selected,
             node_type_label,
+            fidelity,
         );
     }
 

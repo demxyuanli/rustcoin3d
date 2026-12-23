@@ -80,7 +80,7 @@ impl TierConfig {
             },
             CadDisplayTier::Visualization => Self {
                 flat_shading: false, shadows: true,  edges: true,  motion_blur: false,
-                ssao: false, taa: false, fxaa: false, color_grading: false,
+                ssao: false, taa: false, fxaa: true, color_grading: false,
                 ssr: false, volumetric_fog: false, dof: false, hdr_post: false,
             },
             CadDisplayTier::IndustrialDisplay => Self {
@@ -268,6 +268,9 @@ pub(crate) struct GpuInternals {
     pub selection_outline_targets: Option<crate::selection_outline::SelectionOutlineTargets>,
     pub ldr_shade_tex: Option<wgpu::Texture>,
     pub ldr_shade_view: Option<wgpu::TextureView>,
+    /// R8 edge mask produced by SMAA edge detection for the LDR film path.
+    pub smaa_edge_tex: Option<wgpu::Texture>,
+    pub smaa_edge_view: Option<wgpu::TextureView>,
     /// Last scene film (pre-egui) for UiOnly frames.
     pub ui_retain_tex: Option<wgpu::Texture>,
     pub ui_retain_view: Option<wgpu::TextureView>,

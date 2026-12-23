@@ -18,6 +18,16 @@ pub struct EventRouteOpts {
     pub pick_on_click: bool,
     /// Forward the event to [`CameraController::dispatch_window_event`].
     pub camera: bool,
+    /// Run scene-graph hover picking on every `CursorMoved`.
+    /// Hosts that ignore `EventRouteResult::hit_node` / `event_callback_nodes`
+    /// should turn this off: a full `RayPickAction` traversal per mouse move
+    /// stalls camera navigation on large scenes.
+    pub pick_on_move: bool,
+    /// Resolve `EventRouteResult::hit_node` for pointer events through
+    /// `HandleEventAction` even when the scene has no enabled `EventCallback`
+    /// nodes. Hosts that pick on their own can disable this to skip a full
+    /// scene ray cast on every button press/release.
+    pub scene_pointer_pick: bool,
 }
 
 impl Default for EventRouteOpts {
@@ -26,6 +36,8 @@ impl Default for EventRouteOpts {
             left_orbit: true,
             pick_on_click: true,
             camera: true,
+            pick_on_move: true,
+            scene_pointer_pick: true,
         }
     }
 }
@@ -37,6 +49,8 @@ impl EventRouteOpts {
             left_orbit: false,
             pick_on_click: false,
             camera: true,
+            pick_on_move: false,
+            scene_pointer_pick: false,
         }
     }
 }
@@ -181,7 +195,9 @@ impl Engine {
             }
         }
 
-        if !result.overlay_consumed {
+        let skip_move_pick = matches!(event, WindowEvent::CursorMoved { .. })
+            && (!opts.pick_on_move || cam_held);
+        if !result.overlay_consumed && !skip_move_pick {
             let (lx, ly, vw, vh, view, proj) = if pointer_event {
                 self.pointer_pick_frame(cx, cy, ww, wh)
                     .unwrap_or_else(|| {
@@ -198,6 +214,7 @@ impl Engine {
                 let mut ctx = EventContext::new(scene_event, view, proj);
                 ctx.pointer_pick_viewport = Some((vw, vh));
                 let mut action = HandleEventAction::new(ctx);
+                action.skip_pick_without_callbacks = !opts.scene_pointer_pick;
                 apply_to_all_roots(&mut action, &self.world.graph);
                 result.hit_node = action.hit_node;
                 result.event_callback_nodes = action.event_callback_nodes;

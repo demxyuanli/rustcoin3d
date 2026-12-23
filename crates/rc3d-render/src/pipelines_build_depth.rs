@@ -52,6 +52,24 @@ pub(super) fn build_depth_mode_pipelines(
         bias: wgpu::DepthBiasState::default(),
     };
 
+    // CAD polygon offset (OCCT uses glPolygonOffset(1, 1) on fills): push filled
+    // triangles slightly away so coplanar boundary/feature lines always win the
+    // depth test, including LineList pipelines that cannot carry their own bias.
+    // Reversed-Z flips the sign of a positive depth offset.
+    let fill_bias = if depth_reversed_z {
+        wgpu::DepthBiasState { constant: -4, slope_scale: -1.0, clamp: 0.0 }
+    } else {
+        wgpu::DepthBiasState { constant: 4, slope_scale: 1.0, clamp: 0.0 }
+    };
+    // Edge lines sit on the same surface as the biased fills, so pull them
+    // slightly toward the camera (opposite sign of `fill_bias`) to keep
+    // coplanar boundary edges from failing the depth test against fills.
+    let edge_bias = if depth_reversed_z {
+        wgpu::DepthBiasState { constant: 8, slope_scale: 2.0, clamp: 0.0 }
+    } else {
+        wgpu::DepthBiasState { constant: -8, slope_scale: -2.0, clamp: 0.0 }
+    };
+
     let depth_stencil_solid = wgpu::DepthStencilState {
         format: depth_format,
         depth_write_enabled: Some(true),
@@ -72,7 +90,7 @@ pub(super) fn build_depth_mode_pipelines(
             read_mask: 0xff,
             write_mask: 0xff,
         },
-        bias: wgpu::DepthBiasState::default(),
+        bias: fill_bias,
     };
 
     let ms = wgpu::MultisampleState {
@@ -216,6 +234,7 @@ pub(super) fn build_depth_mode_pipelines(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             depth_compare: Some(depth_cmp_main),
+            bias: fill_bias,
             ..depth_stencil.clone()
         }),
         multisample: ms,
@@ -294,11 +313,7 @@ pub(super) fn build_depth_mode_pipelines(
         depth_stencil: Some(wgpu::DepthStencilState {
             depth_write_enabled: Some(false),
             depth_compare: Some(depth_cmp_overlay),
-            bias: wgpu::DepthBiasState {
-                constant: 24,
-                slope_scale: 3.0,
-                clamp: 0.0,
-            },
+            bias: edge_bias,
             ..depth_stencil.clone()
         }),
         multisample: ms,

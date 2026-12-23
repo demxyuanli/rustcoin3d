@@ -68,6 +68,7 @@ fn emit_transparent_draws(
     for (slot, &i) in sorted.iter().enumerate() {
         let slot = slot as u32;
         let dc = ctx.visible[i];
+        let shading = super::draw_opaque::draw_shading(renderer.cad_plaster_shading, dc);
 
         let uniforms = SceneUniforms {
             mvp: dc.mvp.to_cols_array_2d(),
@@ -85,13 +86,8 @@ fn emit_transparent_draws(
                 dc.ambient_color.z,
                 1.0,
             ],
-            specular_color: [
-                dc.specular_color.x,
-                dc.specular_color.y,
-                dc.specular_color.z,
-                1.0,
-            ],
-            shininess: [dc.shininess, 0.0, 0.0, 0.0],
+            specular_color: shading.specular_color,
+            shininess: shading.shininess,
             clip_planes: clip_arr,
             clip_count,
             pbr_base_color: [
@@ -100,7 +96,7 @@ fn emit_transparent_draws(
                 dc.base_color.z,
                 dc.opacity,
             ],
-            pbr_metallic_roughness: [dc.metallic, dc.roughness, dc.anisotropic, 0.0],
+            pbr_metallic_roughness: shading.pbr_metallic_roughness,
             pbr_emissive_alpha: [
                 dc.emissive_color.x,
                 dc.emissive_color.y,
@@ -113,10 +109,10 @@ fn emit_transparent_draws(
                 if dc.double_sided { 1.0 } else { 0.0 },
                 dc.shade_mode_w(),
             ],
-            pbr_clearcoat: [dc.clearcoat_factor, dc.clearcoat_roughness, dc.iridescence_factor, dc.iridescence_ior],
-            pbr_sheen: [dc.sheen_color.x, dc.sheen_color.y, dc.sheen_color.z, dc.sheen_roughness],
-            pbr_specular: [dc.specular_color_factor.x, dc.specular_color_factor.y, dc.specular_color_factor.z, dc.specular_factor],
-            pbr_transmission: [dc.transmission_factor, dc.ior, dc.iridescence_thickness_min, dc.iridescence_thickness_max],
+            pbr_clearcoat: shading.pbr_clearcoat,
+            pbr_sheen: shading.pbr_sheen,
+            pbr_specular: shading.pbr_specular,
+            pbr_transmission: shading.pbr_transmission,
             light_set_index: [dc.light_set_id as f32, 0.0, 0.0, 0.0],
         };
 

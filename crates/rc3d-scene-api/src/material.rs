@@ -92,6 +92,22 @@ impl Material {
         Self::default()
     }
 
+    /// CAD matte plaster preset equivalent to OCCT `Graphic3d_NOM_PLASTER`.
+    pub fn plaster() -> Self {
+        Self {
+            diffuse_color: Vec3::new(0.82, 0.82, 0.82),
+            ambient_color: Vec3::new(0.20, 0.20, 0.20),
+            specular_color: Vec3::new(0.02, 0.02, 0.02),
+            shininess: 1.0,
+            base_color: Vec3::new(0.82, 0.82, 0.82),
+            metallic: 0.0,
+            roughness: 0.95,
+            specular_factor: 0.03,
+            specular_color_factor: Vec3::ONE,
+            ..Default::default()
+        }
+    }
+
     pub fn diffuse(color: Vec3) -> Self {
         Self {
             diffuse_color: color,

@@ -1,5 +1,6 @@
 //! Shape trait and built-in geometry types.
 
+use rc3d_core::geometry_spec::GeometrySpec;
 use rc3d_core::math::{Mat4, Vec3};
 use rc3d_core::Aabb;
 use rc3d_mesh::topology::TriangleMesh;
@@ -263,9 +264,37 @@ pub struct Mesh {
     pub(crate) props: ShapeProps,
     /// Pre-compiled TriangleMesh from from_raw / from_indexed.
     pub(crate) cached_topology: Option<TriangleMesh>,
+    /// Canonical geometry document when this mesh is data-spec backed.
+    pub geometry_spec: Option<GeometrySpec>,
 }
 
 impl Mesh {
+    /// Build a shape from an in-memory canonical geometry data document.
+    pub fn from_geometry_spec(spec: GeometrySpec) -> Self {
+        let positions = spec
+            .vertices
+            .iter()
+            .map(|v| Vec3::from_array(v.position))
+            .collect();
+        let indices = spec.indices.clone();
+        let normals = Some(
+            spec.vertices
+                .iter()
+                .map(|v| Vec3::from_array(v.normal))
+                .collect(),
+        );
+        let texcoords = Some(spec.vertices.iter().map(|v| v.texcoord).collect());
+        Self {
+            positions,
+            indices,
+            normals,
+            texcoords,
+            props: ShapeProps::default(),
+            cached_topology: None,
+            geometry_spec: Some(spec),
+        }
+    }
+
     /// Construct from raw non-indexed triangle positions (AoS, every 3 = one triangle).
     pub fn from_raw(positions: &[Vec3], indices: &[u32]) -> Self {
         let topology = TriangleMesh::from_indexed(positions, indices);
@@ -276,6 +305,7 @@ impl Mesh {
             texcoords: None,
             props: ShapeProps::default(),
             cached_topology: Some(topology),
+            geometry_spec: None,
         }
     }
 
@@ -305,6 +335,7 @@ impl Mesh {
             texcoords: None,
             props: ShapeProps::default(),
             cached_topology: Some(topology),
+            geometry_spec: None,
         }
     }
 
@@ -313,6 +344,10 @@ impl Mesh {
 
 impl Shape for Mesh {
     fn compile(&self) -> TriangleMesh {
+        if let Some(spec) = &self.geometry_spec {
+            return rc3d_mesh::fidelity::geometry_spec_to_triangle_mesh(spec)
+                .unwrap_or_else(|_| TriangleMesh::empty());
+        }
         if let Some(ref t) = self.cached_topology {
             return t.clone();
         }
@@ -320,6 +355,9 @@ impl Shape for Mesh {
     }
 
     fn aabb(&self) -> Aabb {
+        if let Some(spec) = &self.geometry_spec {
+            return spec.aabb();
+        }
         if let Some(ref t) = self.cached_topology {
             return t.bounding_box();
         }
@@ -336,6 +374,11 @@ impl Shape for Mesh {
     shape_props!(self);
 
     fn node_data(&self) -> NodeData {
+        if let Some(spec) = &self.geometry_spec {
+            return NodeData::IndexedFaceSet(IndexedFaceSetNode::from_geometry_spec(
+                spec.clone(),
+            ));
+        }
         // Coord_index in OIV format: each triangle terminated by -1
         let tri_count = self.indices.len() / 3;
         let mut coord_index = Vec::with_capacity(tri_count * 4);
@@ -349,6 +392,10 @@ impl Shape for Mesh {
     }
 
     fn add_geometry_nodes(&self, graph: &mut SceneGraph, parent: rc3d_core::NodeId) {
+        if self.geometry_spec.is_some() {
+            graph.add_child(parent, self.node_data());
+            return;
+        }
         graph.add_child(
             parent,
             NodeData::Coordinate3(Coordinate3Node::from_points(self.positions.clone())),

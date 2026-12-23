@@ -140,6 +140,16 @@ fn view_background_items(
             push(EditorCommand::SetBgMode(mode));
         }
     }
+    if ui
+        .button(t(loc, "view.bg.mayo"))
+        .on_hover_text(t(loc, "view.bg.mayo_hint"))
+        .clicked()
+    {
+        let preset = rc3d_engine_api::background::BackgroundSettings::mayo_cad_gradient();
+        push(EditorCommand::SetBgMode(preset.mode));
+        push(EditorCommand::SetBgTopColor(preset.top_color));
+        push(EditorCommand::SetBgBotColor(preset.bot_color));
+    }
     ui.separator();
     color_cmd(ui, ui_ctx.bg_top, t(loc, "view.bg.top"), |c| {
         push(EditorCommand::SetBgTopColor(c));

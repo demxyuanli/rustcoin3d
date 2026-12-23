@@ -4,6 +4,7 @@
 //! and indexed face sets to avoid redundant tessellation.
 
 use rc3d_core::Aabb;
+use rc3d_mesh::fidelity::GeometryFidelity;
 use rc3d_mesh::MeshletData;
 use std::sync::Arc;
 
@@ -60,16 +61,33 @@ pub enum ShapeKey {
     },
 }
 
-/// Cached shape data tuple:
-/// (vertices, indices, feature edge positions, full edge positions, AABB, meshlet data)
-pub type CachedShapeData = (
-    Arc<Vec<Vertex>>,
-    Arc<Vec<u32>>,
-    Arc<Vec<[f32; 3]>>,
-    Arc<Vec<[f32; 3]>>,
-    Aabb,
-    Option<Arc<MeshletData>>,
-);
+/// Cached renderable shape together with the provenance of its geometry.
+#[derive(Clone, Debug)]
+pub struct CachedShapeData {
+    pub vertices: Arc<Vec<Vertex>>,
+    pub indices: Arc<Vec<u32>>,
+    pub edge_feature: Arc<Vec<[f32; 3]>>,
+    pub edge_full: Arc<Vec<[f32; 3]>>,
+    pub edge_silhouette: Arc<Vec<[f32; 3]>>,
+    pub local_aabb: Aabb,
+    pub meshlet_data: Option<Arc<MeshletData>>,
+    pub fidelity: GeometryFidelity,
+}
+
+impl CachedShapeData {
+    pub fn empty(fidelity: GeometryFidelity) -> Self {
+        Self {
+            vertices: Arc::new(Vec::new()),
+            indices: Arc::new(Vec::new()),
+            edge_feature: Arc::new(Vec::new()),
+            edge_full: Arc::new(Vec::new()),
+            edge_silhouette: Arc::new(Vec::new()),
+            local_aabb: Aabb::empty(),
+            meshlet_data: None,
+            fidelity,
+        }
+    }
+}
 
 /// Maximum number of edge positions to prevent memory exhaustion.
 pub const MAX_EDGE_POSITIONS: usize = 50_000_000;
@@ -96,10 +114,10 @@ pub fn set_meshlet_triangle_threshold(max_tris: usize) {
 }
 
 /// Runtime-configurable feature edge crease angle (degrees).
-/// Default 12°. Set via `set_feature_crease_angle`.
+/// Default 30°. Set via `set_feature_crease_angle`.
 #[allow(clippy::incompatible_msrv)]
 static FEATURE_CREASE_ANGLE_BITS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(12.0f32.to_bits());
+    std::sync::atomic::AtomicU32::new(30.0f32.to_bits());
 
 /// Get the current feature edge crease angle in degrees.
 pub fn feature_crease_angle() -> f32 {
