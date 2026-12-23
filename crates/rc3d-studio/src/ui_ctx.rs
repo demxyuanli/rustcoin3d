@@ -16,7 +16,7 @@ pub fn build_ui_ctx(
     let selected: HashSet<_> = engine.world.graph.selected_nodes().iter().copied().collect();
     let selected_count = selected.len();
     let r = engine.renderer.as_ref();
-    let display_mode = r.map(|r| r.display_mode()).unwrap_or(DisplayMode::Shaded);
+    let display_mode = r.map(|r| r.display_mode()).unwrap_or(DisplayMode::ShadedWithEdges);
     let layout = r.map(|r| r.viewport_layout().layout_mode).unwrap_or(LayoutMode::Single);
     let active_vp = r
         .and_then(|r| r.viewport_layout().active())
@@ -73,7 +73,8 @@ pub fn build_ui_ctx(
         xray_mode: r.map(|r| r.xray_mode).unwrap_or(false),
         ghost_unselected: r.map(|r| r.ghost_unselected).unwrap_or(false),
         ghost_opacity: r.map(|r| r.ghost_opacity).unwrap_or(0.18),
-        feature_edge_color: r.map(|r| r.feature_edge_color).unwrap_or([0.9, 0.15, 0.1, 1.0]),
+        feature_edge_color: r.map(|r| r.feature_edge_color).unwrap_or([0.0, 0.0, 0.0, 1.0]),
+        feature_edge_width: r.map(|r| r.feature_edge_width).unwrap_or(1.0),
         wireframe_edge_color: r
             .map(|r| r.wireframe_edge_color)
             .unwrap_or([0.1, 0.2, 0.55, 1.0]),

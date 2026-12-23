@@ -86,6 +86,7 @@ pub fn apply_command(
         | EditorCommand::SetFillStyle(_)
         | EditorCommand::SetEdgeStyle(_)
         | EditorCommand::SetFeatureEdgeColor(_)
+        | EditorCommand::SetFeatureEdgeWidth(_)
         | EditorCommand::SetWireframeEdgeColor(_)
         | EditorCommand::SetHiddenEdgeColor(_)
         | EditorCommand::SetCreaseAngle(_)

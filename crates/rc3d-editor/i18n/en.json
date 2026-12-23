@@ -104,6 +104,7 @@
   "edge.hard": "Hard",
   "edge.adjacent": "Adjacent",
   "edge.feature": "Feature",
+  "edge.feature_width": "feature edge width",
   "edge.wireframe": "Wireframe",
   "edge.hidden": "Hidden",
   "edge.crease_deg": "crease deg",

@@ -229,6 +229,20 @@ fn render_panel(ui: &mut egui::Ui, ui_ctx: &EditorUiContext, push: &mut impl FnM
     }
 
     ui.separator();
+    ui.label(t(loc, "edge.feature"));
+    let mut fc = ui_ctx.feature_edge_color;
+    if ui.color_edit_button_rgba_unmultiplied(&mut fc).changed() {
+        push(EditorCommand::SetFeatureEdgeColor(fc));
+    }
+    let mut fw = ui_ctx.feature_edge_width;
+    if ui
+        .add(egui::Slider::new(&mut fw, 0.5..=6.0).text(t(loc, "edge.feature_width")))
+        .changed()
+    {
+        push(EditorCommand::SetFeatureEdgeWidth(fw));
+    }
+
+    ui.separator();
     ui.label(t(loc, "render.features"));
     crate::ui::menus::view_render_features_menu(ui, ui_ctx, push);
 }

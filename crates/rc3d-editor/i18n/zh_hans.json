@@ -104,6 +104,7 @@
   "edge.hard": "硬边",
   "edge.adjacent": "邻接",
   "edge.feature": "特征",
+  "edge.feature_width": "特征边线宽",
   "edge.wireframe": "线框",
   "edge.hidden": "隐藏",
   "edge.crease_deg": "折痕角度",

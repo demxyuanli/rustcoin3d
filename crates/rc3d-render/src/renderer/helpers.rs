@@ -137,18 +137,70 @@ impl Renderer {
         pass: &mut wgpu::RenderPass<'_>,
         mesh_id: crate::gpu_resource::MeshId,
         last_bound: &mut Option<crate::gpu_resource::MeshId>,
+        kind: EdgeLineKind,
     ) -> bool {
         let Some(mesh) = self.get_mesh(mesh_id) else { return false };
-        let Some(ref buf) = mesh.edge_expanded_buffer else { return false };
-        if mesh.edge_expanded_count == 0 {
+        let (buf, count) = match kind {
+            EdgeLineKind::Feature => (&mesh.edge_expanded_buffer, mesh.edge_expanded_count),
+            EdgeLineKind::WireframeFull => (
+                &mesh.wireframe_edge_expanded_buffer,
+                mesh.wireframe_edge_expanded_count,
+            ),
+        };
+        let Some(edge_buffer) = buf else { return false };
+        if count == 0 {
             return false;
         }
         if last_bound.map_or(true, |id| id != mesh_id) {
-            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.set_vertex_buffer(0, edge_buffer.slice(..));
             *last_bound = Some(mesh_id);
         }
-        pass.draw(0..mesh.edge_expanded_count, 0..1);
+        pass.draw(0..count, 0..1);
         true
+    }
+
+    /// Draw CPU-supplied / cached expanded edges for the AA line pipeline.
+    /// Builds a transient expanded vertex buffer when the GPU mesh has none.
+    pub(crate) fn bind_and_draw_expanded_edges(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        dc: &DrawCall,
+        handle: Option<crate::gpu_resource::MeshId>,
+        kind: EdgeLineKind,
+    ) {
+        if let Some(mesh_id) = handle {
+            if let Some(mesh) = self.get_mesh(mesh_id) {
+                let (buf, count) = match kind {
+                    EdgeLineKind::Feature => (&mesh.edge_expanded_buffer, mesh.edge_expanded_count),
+                    EdgeLineKind::WireframeFull => (
+                        &mesh.wireframe_edge_expanded_buffer,
+                        mesh.wireframe_edge_expanded_count,
+                    ),
+                };
+                if let Some(edge_buffer) = buf {
+                    if count > 0 {
+                        pass.set_vertex_buffer(0, edge_buffer.slice(..));
+                        pass.draw(0..count, 0..1);
+                        return;
+                    }
+                }
+            }
+        }
+        let cpu_edges = match kind {
+            EdgeLineKind::Feature => &dc.edge_positions,
+            EdgeLineKind::WireframeFull => &dc.wireframe_edge_positions,
+        };
+        let verts = crate::gpu_resource::GpuResourceManager::expand_edge_vertices(cpu_edges);
+        if verts.is_empty() {
+            return;
+        }
+        let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Edge Expanded VB (CPU)"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        pass.set_vertex_buffer(0, vb.slice(..));
+        pass.draw(0..verts.len() as u32, 0..1);
     }
 
     pub(crate) fn bind_and_draw_edges(
@@ -361,8 +413,10 @@ impl Renderer {
     }
 
     pub(crate) fn ensure_ldr_shade_target(&mut self) {
-        let w = self.config.width.max(1);
-        let h = self.config.height.max(1);
+        // Match the active render target, including offscreen captures and editor
+        // viewport textures that do not equal the swapchain extent.
+        let w = self.pass_target_size.0.max(1);
+        let h = self.pass_target_size.1.max(1);
         let fmt = self.config.format;
         let need_new = self.gpu.ldr_shade_tex.as_ref().map_or(true, |t| {
             let s = t.size();

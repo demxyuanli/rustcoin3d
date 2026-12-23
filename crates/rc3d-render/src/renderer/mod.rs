@@ -130,8 +130,10 @@ pub struct Renderer {
     pub outline_width: f32,
     /// Selection/bbox outline color. Default: orange.
     pub outline_color: [f32; 4],
-    /// Feature edge color (ShadedWithEdges / FlatWithEdge). Default: red.
+    /// Feature edge color (ShadedWithEdges / FlatWithEdge). Default: dark charcoal.
     pub feature_edge_color: [f32; 4],
+    /// Feature / wireframe edge core width in pixels (0.5..=6.0). Default: 1.0.
+    pub feature_edge_width: f32,
     /// Full wireframe overlay edge color. Default: dark blue.
     pub wireframe_edge_color: [f32; 4],
     /// Occluded HiddenLine dashes (Fast HLR). Default: mid gray.
@@ -948,8 +950,8 @@ impl Renderer {
             enable_bloom: true,
             hdr_post_processing: false,
             enable_wboit: true,
-            global_display_mode: DisplayMode::Shaded,
-            user_display_mode: DisplayMode::Shaded,
+            global_display_mode: DisplayMode::ShadedWithEdges,
+            user_display_mode: DisplayMode::ShadedWithEdges,
             tier_wants_shadow: true,
             tier_wants_edges: true,
             wireframe_overlay: false,
@@ -961,7 +963,8 @@ impl Renderer {
             pass_target_size: (1, 1),
             outline_width: 1.0,
             outline_color: [1.0, 0.5, 0.0, 1.0], // orange
-            feature_edge_color: [0.9, 0.15, 0.1, 1.0], // red
+            feature_edge_color: [0.06, 0.07, 0.09, 1.0], // CAD near-black boundary edges
+            feature_edge_width: 1.0,
             wireframe_edge_color: [0.15, 0.25, 0.7, 1.0], // dark blue
             hidden_edge_color: [0.62, 0.64, 0.68, 1.0],
             hidden_line_fill_color: [0.14, 0.14, 0.15, 1.0],
@@ -1498,6 +1501,8 @@ impl Renderer {
         self.hud_enabled = settings.display.hud_enabled;
         self.outline_width = settings.display.outline_width;
         self.outline_color = settings.display.outline_color;
+        self.feature_edge_color = settings.display.feature_edge_color;
+        self.feature_edge_width = settings.display.feature_edge_width.clamp(0.5, 6.0);
         self.xray_mode = settings.display.xray_mode;
         self.ghost_unselected = settings.display.ghost_unselected;
         self.ghost_opacity = settings.display.ghost_opacity;
@@ -1587,9 +1592,14 @@ impl Renderer {
         self.outline_color = rgba;
     }
 
-    /// RGBA for feature (crease) edges in ShadedWithEdges / FlatWithEdge modes. Default: red.
+    /// RGBA for feature (crease) edges in ShadedWithEdges / FlatWithEdge modes. Default: dark charcoal.
     pub fn set_feature_edge_color(&mut self, rgba: [f32; 4]) {
         self.feature_edge_color = rgba;
+    }
+
+    /// Core width in pixels for AA feature and wireframe edges (0.5..=6.0). Default: 1.0.
+    pub fn set_feature_edge_width(&mut self, width: f32) {
+        self.feature_edge_width = width.clamp(0.5, 6.0);
     }
 
     /// RGBA for full wireframe overlay edges (F5). Default: dark blue.

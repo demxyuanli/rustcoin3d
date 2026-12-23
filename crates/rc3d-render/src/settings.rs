@@ -62,6 +62,10 @@ pub struct DisplaySettings {
     pub hud_enabled: bool,
     pub outline_width: f32,
     pub outline_color: [f32; 4],
+    /// Feature edge overlay color (ShadedWithEdges / FlatWithEdge).
+    pub feature_edge_color: [f32; 4],
+    /// Feature / wireframe edge core width in pixels.
+    pub feature_edge_width: f32,
     pub xray_mode: bool,
     /// HOOPS Isolate/Ghost: unselected filled geometry becomes translucent.
     pub ghost_unselected: bool,
@@ -104,6 +108,8 @@ impl Default for DisplaySettings {
             hud_enabled: true,
             outline_width: 1.0,
             outline_color: [1.0, 0.5, 0.0, 1.0],
+            feature_edge_color: [0.06, 0.07, 0.09, 1.0],
+            feature_edge_width: 1.0,
             xray_mode: false,
             ghost_unselected: false,
             ghost_opacity: crate::render_action::GHOST_UNSELECTED_OPACITY,

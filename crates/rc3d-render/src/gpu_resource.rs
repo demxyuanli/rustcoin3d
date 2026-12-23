@@ -31,6 +31,9 @@ pub struct GpuMesh {
     /// Expanded edge vertices for anti-aliased line rendering (6 vertices per segment).
     pub edge_expanded_buffer: Option<wgpu::Buffer>,
     pub edge_expanded_count: u32,
+    /// Expanded wireframe edge vertices for the AA line pipeline.
+    pub wireframe_edge_expanded_buffer: Option<wgpu::Buffer>,
+    pub wireframe_edge_expanded_count: u32,
     pub generation: u32,
 }
 
@@ -71,15 +74,10 @@ impl GpuResourceManager {
         (Some(buf), line_verts.len() as u32)
     }
 
-    /// Build expanded edge buffer for anti-aliased line rendering.
-    /// Each segment (A, B) produces 6 `LineVertexExpanded` vertices (2 triangles),
-    /// encoding the partner endpoint and which side (-1/+1) of the quad each vertex belongs to.
-    fn expanded_edge_buffer_from_positions(
-        device: &wgpu::Device,
-        edge_positions: &[[f32; 3]],
-    ) -> (Option<wgpu::Buffer>, u32) {
+    /// Expand segment pairs into 6 quad vertices per segment for the AA line pipeline.
+    pub(crate) fn expand_edge_vertices(edge_positions: &[[f32; 3]]) -> Vec<LineVertexExpanded> {
         if edge_positions.len() < 2 {
-            return (None, 0);
+            return Vec::new();
         }
         let segments = edge_positions.len() / 2;
         let mut verts: Vec<LineVertexExpanded> = Vec::with_capacity(segments * 6);
@@ -95,8 +93,23 @@ impl GpuResourceManager {
             verts.push(LineVertexExpanded { position: b, partner: a, side:  1.0 });
             verts.push(LineVertexExpanded { position: a, partner: b, side:  1.0 });
         }
+        verts
+    }
+
+    /// Build expanded edge buffer for anti-aliased line rendering.
+    /// Each segment (A, B) produces 6 `LineVertexExpanded` vertices (2 triangles),
+    /// encoding the partner endpoint and which side (-1/+1) of the quad each vertex belongs to.
+    fn expanded_edge_buffer_from_positions(
+        device: &wgpu::Device,
+        label: &'static str,
+        edge_positions: &[[f32; 3]],
+    ) -> (Option<wgpu::Buffer>, u32) {
+        let verts = Self::expand_edge_vertices(edge_positions);
+        if verts.is_empty() {
+            return (None, 0);
+        }
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Edge Expanded Vertices"),
+            label: Some(label),
             contents: bytemuck::cast_slice(&verts),
             usage: wgpu::BufferUsages::VERTEX,
         });
@@ -135,8 +148,17 @@ impl GpuResourceManager {
             "Edge Vertices (wireframe full)",
             wireframe_edge_positions,
         );
-        let (edge_expanded_buffer, edge_expanded_count) =
-            Self::expanded_edge_buffer_from_positions(device, feature_edge_positions);
+        let (edge_expanded_buffer, edge_expanded_count) = Self::expanded_edge_buffer_from_positions(
+            device,
+            "Edge Expanded Vertices (feature)",
+            feature_edge_positions,
+        );
+        let (wireframe_edge_expanded_buffer, wireframe_edge_expanded_count) =
+            Self::expanded_edge_buffer_from_positions(
+                device,
+                "Edge Expanded Vertices (wireframe full)",
+                wireframe_edge_positions,
+            );
 
         self.meshes.insert(GpuMesh {
             vertex_buffer,
@@ -149,6 +171,8 @@ impl GpuResourceManager {
             wireframe_edge_vertex_count,
             edge_expanded_buffer,
             edge_expanded_count,
+            wireframe_edge_expanded_buffer,
+            wireframe_edge_expanded_count,
             generation: 0,
         })
     }
@@ -181,6 +205,17 @@ impl GpuResourceManager {
             "Skinned mesh edges (wireframe full)",
             wireframe_edge_positions,
         );
+        let (edge_expanded_buffer, edge_expanded_count) = Self::expanded_edge_buffer_from_positions(
+            device,
+            "Skinned mesh expanded edges (feature)",
+            feature_edge_positions,
+        );
+        let (wireframe_edge_expanded_buffer, wireframe_edge_expanded_count) =
+            Self::expanded_edge_buffer_from_positions(
+                device,
+                "Skinned mesh expanded edges (wireframe full)",
+                wireframe_edge_positions,
+            );
 
         self.meshes.insert(GpuMesh {
             vertex_buffer,
@@ -191,8 +226,10 @@ impl GpuResourceManager {
             edge_vertex_count,
             wireframe_edge_vertex_buffer,
             wireframe_edge_vertex_count,
-            edge_expanded_buffer: None,
-            edge_expanded_count: 0,
+            edge_expanded_buffer,
+            edge_expanded_count,
+            wireframe_edge_expanded_buffer,
+            wireframe_edge_expanded_count,
             generation: 0,
         })
     }

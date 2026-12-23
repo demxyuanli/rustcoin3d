@@ -44,8 +44,8 @@ Scene Graph → RenderAction → DrawCall[] ──┐
 9. **Decal pass** — Projected texture decals
 10. **Volume pass** — Raymarch volume rendering
 11. **Point cloud pass** — Large-scale point rendering
-12. **Wireframe pass** — Wireframe display mode only
-13. **Edge overlay** — Topological edge lines with depth test
+12. **Wireframe pass** — Full topological edges through the AA line pipeline
+13. **Edge overlay** — Topological edge lines with depth test through the AA line pipeline
 14. **Selection pass** — Selection fill + screen-space outline
 15. **Transparent pass** — Alpha-blended, distance-sorted
 
@@ -313,6 +313,18 @@ CPU render pass:
 |------|-------------|----------------|
 | Shaded | Full PBR shading | Default solid pass |
 | ShadedWithEdges | PBR + edge overlay | Solid pass + edge pass (depth-tested) |
-| Wireframe | Wireframe only | Separate wireframe pass |
+| Wireframe | Wireframe only | Wireframe pass using the AA expanded-quad line pipeline |
 | HiddenLine | Hidden line removal | Dark fill + visible crease + dashed occluded edges (inverted depth) |
 | Flat | Flat (no lighting) | Flat color vertex shader |
+
+Feature edges and full wireframe both use the expanded-quad `line_aa.wgsl`
+pipeline (pixel-space expansion, configurable core width plus a 0.8px AA
+feather). `Renderer.feature_edge_color` / `set_feature_edge_color` and
+`Renderer.feature_edge_width` / `set_feature_edge_width` (0.5..=6.0 px,
+default 1.0) are exposed publicly and mirrored in `DisplaySettings`; the
+Studio/Editor render inspector edits both. GPU meshes cache expanded vertex
+buffers for feature and wireframe edges, with a CPU fallback for non-cached
+draw calls. Fill pipelines write biased depth, while `edge_overlay_aa` carries
+the opposite signed bias for both forward and reversed-Z so coplanar trim
+edges pass the depth test against fills without bleeding through unrelated
+surfaces.

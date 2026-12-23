@@ -125,6 +125,7 @@ pub struct EditorUiContext {
     pub ghost_unselected: bool,
     pub ghost_opacity: f32,
     pub feature_edge_color: [f32; 4],
+    pub feature_edge_width: f32,
     pub wireframe_edge_color: [f32; 4],
     pub hidden_edge_color: [f32; 4],
     pub crease_angle: f32,

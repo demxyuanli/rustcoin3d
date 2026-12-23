@@ -62,6 +62,11 @@ pub(super) fn apply(
                 r.set_feature_edge_color(c);
             }
         }
+        EditorCommand::SetFeatureEdgeWidth(w) => {
+            if let Some(r) = engine.renderer.as_mut() {
+                r.set_feature_edge_width(w);
+            }
+        }
         EditorCommand::SetWireframeEdgeColor(c) => {
             if let Some(r) = engine.renderer.as_mut() {
                 r.set_wireframe_edge_color(c);

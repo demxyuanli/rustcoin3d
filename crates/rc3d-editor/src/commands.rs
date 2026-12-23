@@ -118,6 +118,7 @@ pub enum EditorCommand {
     SetFillStyle(FillStyle),
     SetEdgeStyle(EdgeStyle),
     SetFeatureEdgeColor([f32; 4]),
+    SetFeatureEdgeWidth(f32),
     SetWireframeEdgeColor([f32; 4]),
     SetHiddenEdgeColor([f32; 4]),
     SetCreaseAngle(f32),

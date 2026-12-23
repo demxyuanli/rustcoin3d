@@ -1,6 +1,6 @@
 use super::PassContext;
 use crate::gpu_resource::EdgeLineKind;
-use crate::vertex::FlatUniforms;
+use crate::vertex::LineUniforms;
 
 pub(super) fn pass_wireframe(
     renderer: &mut crate::renderer::Renderer,
@@ -30,8 +30,15 @@ pub(super) fn pass_wireframe(
     } else {
         wgpu::LoadOp::Clear(0u32)
     };
+
+    renderer.gpu.line_pool.reset();
+    let viewport_w = renderer.current_pass_viewport().width.max(1) as f32;
+    let viewport_h = renderer.current_pass_viewport().height.max(1) as f32;
+    let half_width_px = (renderer.feature_edge_width * 0.5).max(0.25);
+    let aa_px = 0.8;
+
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("Wireframe Pass"),
+        label: Some("Wireframe Pass (AA)"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view,
             resolve_target: None,
@@ -55,28 +62,24 @@ pub(super) fn pass_wireframe(
     renderer.apply_scene_viewport(&mut pass);
 
     pass.set_stencil_reference(0);
-    // Line list per topological edge (same as edge overlay). PolygonMode::Line draws each
-    // triangle edge twice with near-identical depth and no depth write, causing z-fighting
-    // and broken-looking segments on shared edges.
-    pass.set_pipeline(&pl.edge_overlay);
+    // AA expanded-quad line pipeline (same as feature edge overlay) instead of
+    // single-pixel LineList, so full wireframe stays legible at any DPI.
+    pass.set_pipeline(&pl.edge_overlay_aa);
     let mut last_bound_edge_mesh = None;
     for &i in ctx.solid_order {
         let dc = ctx.visible[i];
         if !dc.appearance().wants_full_edges() {
             continue;
         }
-        let uniforms = FlatUniforms {
+        let line_uniforms = LineUniforms {
             mvp: dc.mvp.to_cols_array_2d(),
             color: renderer.wireframe_edge_color,
-            model: dc.model_matrix.to_cols_array_2d(),
-            clip_planes: [[0.0; 4]; 6],
-            clip_count: [0.0, 0.0, 0.0, 0.0],
-            ..Default::default()
+            line_params: [half_width_px, aa_px, viewport_w, viewport_h],
         };
-        if let Some(offset) = renderer.gpu.flat_pool.push_flat(&uniforms) {
-            pass.set_bind_group(0, renderer.gpu.flat_pool.bind_group(), &[offset]);
+        if let Some(offset) = renderer.gpu.line_pool.push_line(&line_uniforms) {
+            pass.set_bind_group(0, renderer.gpu.line_pool.bind_group(), &[offset]);
             let drawn = if let Some(mesh_id) = ctx.mesh_handles[i] {
-                renderer.draw_edges_batched(
+                renderer.draw_expanded_edges_batched(
                     &mut pass,
                     mesh_id,
                     &mut last_bound_edge_mesh,
@@ -86,12 +89,13 @@ pub(super) fn pass_wireframe(
                 false
             };
             if !drawn {
-                renderer.bind_and_draw_edges(
+                renderer.bind_and_draw_expanded_edges(
                     &mut pass,
                     dc,
                     ctx.mesh_handles[i],
                     EdgeLineKind::WireframeFull,
                 );
+                last_bound_edge_mesh = None;
             }
         }
     }
