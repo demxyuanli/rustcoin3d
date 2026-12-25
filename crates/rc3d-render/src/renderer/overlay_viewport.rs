@@ -67,6 +67,7 @@ impl super::Renderer {
         let saved_hdr = self.hdr_post_processing;
         let saved_fxaa = self.enable_ldr_fxaa;
         let saved_smaa = self.enable_ldr_smaa;
+        let saved_msaa = self.enable_ldr_msaa;
         let saved_hud = self.hud_enabled;
         let saved_grid = self.grid_enabled;
         let saved_omni = self.enable_omni_shadows;
@@ -97,6 +98,7 @@ impl super::Renderer {
         self.hdr_post_processing = false;
         self.enable_ldr_fxaa = false;
         self.enable_ldr_smaa = false;
+        self.enable_ldr_msaa = false;
         self.hud_enabled = false;
         self.grid_enabled = false;
         self.enable_omni_shadows = false;
@@ -162,6 +164,7 @@ impl super::Renderer {
         self.hdr_post_processing = saved_hdr;
         self.enable_ldr_fxaa = saved_fxaa;
         self.enable_ldr_smaa = saved_smaa;
+        self.enable_ldr_msaa = saved_msaa;
         self.hud_enabled = saved_hud;
         self.grid_enabled = saved_grid;
         self.enable_omni_shadows = saved_omni;

@@ -30,6 +30,8 @@ pub struct DepthModePipelines {
     pub solid_depth_prepass: wgpu::RenderPipeline,
     /// Flat color solid: MVP + uniform color, no lighting/PBR.
     pub flat_solid: wgpu::RenderPipeline,
+    /// Flat solid with color writes disabled (depth-only overlay occlusion rebuild).
+    pub flat_solid_depth_prepass: wgpu::RenderPipeline,
     pub wireframe: wgpu::RenderPipeline,
     pub edge_overlay: wgpu::RenderPipeline,
     pub edge_overlay_aa: wgpu::RenderPipeline,
@@ -58,6 +60,9 @@ pub struct PipelineSet {
     /// Same as forward/reverse but color targets use `Rgba16Float` for HDR scene + post.
     pub forward_hdr: DepthModePipelines,
     pub reverse_hdr: DepthModePipelines,
+    /// 4x multisampled LDR scene pipelines (None when the adapter lacks MSAA).
+    pub forward_msaa: Option<DepthModePipelines>,
+    pub reverse_msaa: Option<DepthModePipelines>,
     /// Line list on swapchain without depth stencil (viewport split borders overlay).
     pub viewport_border_lines: wgpu::RenderPipeline,
     /// Line list without depth (legacy 2D MarkupNode screen-space overlay).
@@ -97,10 +102,22 @@ impl PipelineSet {
         }
     }
 
+    /// Multisampled LDR scene pipelines for 2x/4x MSAA targets.
+    /// Falls back to the single-sample set when MSAA pipelines are unavailable.
+    #[inline]
+    pub fn for_msaa(&self, depth_reversed_z: bool) -> &DepthModePipelines {
+        match (depth_reversed_z, &self.reverse_msaa, &self.forward_msaa) {
+            (true, Some(pl), _) => pl,
+            (false, _, Some(pl)) => pl,
+            _ => self.for_depth(depth_reversed_z),
+        }
+    }
+
     pub fn create(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         shader_cache: &mut ShaderVariantCache,
+        msaa_supported: bool,
     ) -> Self {
         let depth_format = wgpu::TextureFormat::Depth32FloatStencil8;
 
@@ -433,6 +450,7 @@ impl PipelineSet {
             &section_cap_shader,
             &section_cap_mesh_shader,
             &line_aa_shader,
+            1,
         );
         let reverse = build_depth_mode_pipelines(
             device,
@@ -446,6 +464,7 @@ impl PipelineSet {
             &section_cap_shader,
             &section_cap_mesh_shader,
             &line_aa_shader,
+            1,
         );
 
         let hdr_color = wgpu::TextureFormat::Rgba16Float;
@@ -461,6 +480,7 @@ impl PipelineSet {
             &section_cap_shader,
             &section_cap_mesh_shader,
             &line_aa_shader,
+            1,
         );
         let reverse_hdr = build_depth_mode_pipelines(
             device,
@@ -474,7 +494,40 @@ impl PipelineSet {
             &section_cap_shader,
             &section_cap_mesh_shader,
             &line_aa_shader,
+            1,
         );
+        let forward_msaa = msaa_supported.then(|| {
+            build_depth_mode_pipelines(
+                device,
+                format,
+                depth_format,
+                false,
+                &lit_pll,
+                &flat_pll,
+                pbr_shader,
+                &flat_shader,
+                &section_cap_shader,
+                &section_cap_mesh_shader,
+                &line_aa_shader,
+                4,
+            )
+        });
+        let reverse_msaa = msaa_supported.then(|| {
+            build_depth_mode_pipelines(
+                device,
+                format,
+                depth_format,
+                true,
+                &lit_pll,
+                &flat_pll,
+                pbr_shader,
+                &flat_shader,
+                &section_cap_shader,
+                &section_cap_mesh_shader,
+                &line_aa_shader,
+                4,
+            )
+        });
 
         let viewport_border_ms = wgpu::MultisampleState {
             count: 1,
@@ -743,6 +796,8 @@ impl PipelineSet {
             reverse,
             forward_hdr,
             reverse_hdr,
+            forward_msaa,
+            reverse_msaa,
             viewport_border_lines,
             markup_lines_screen,
             markup_lines_forward,

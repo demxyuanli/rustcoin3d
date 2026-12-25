@@ -67,8 +67,12 @@ struct BgUniforms {
 
 pub struct BgPass {
     pipeline_2d: wgpu::RenderPipeline,
+    /// 4x MSAA variant, only built when the adapter supports 4x attachments.
+    pipeline_2d_msaa: Option<wgpu::RenderPipeline>,
     bgl_2d: wgpu::BindGroupLayout,
     pipeline_cubemap: wgpu::RenderPipeline,
+    /// 4x MSAA variant, only built when the adapter supports 4x attachments.
+    pipeline_cubemap_msaa: Option<wgpu::RenderPipeline>,
     bgl_cubemap: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     pub image_view: Option<wgpu::TextureView>,
@@ -84,7 +88,12 @@ pub struct BgPass {
 }
 
 impl BgPass {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        msaa_supported: bool,
+    ) -> Self {
         let shader_2d = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("background.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/background.wgsl").into()),
@@ -131,27 +140,31 @@ impl BgPass {
             bind_group_layouts: &[Some(&bgl_2d)],
             immediate_size: 0,
         });
-        let pipeline_2d = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Background 2D"),
-            layout: Some(&layout_2d),
-            vertex: wgpu::VertexState {
-                module: &shader_2d, entry_point: Some("vs_main"),
-                buffers: &[], compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader_2d, entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState { count: 1, ..Default::default() },
-            multiview_mask: None, cache: None,
-        });
+        let make_2d = |label: &str, sample_count: u32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout_2d),
+                vertex: wgpu::VertexState {
+                    module: &shader_2d, entry_point: Some("vs_main"),
+                    buffers: &[], compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader_2d, entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+                multiview_mask: None, cache: None,
+            })
+        };
+        let pipeline_2d = make_2d("Background 2D", 1);
+        let pipeline_2d_msaa = msaa_supported.then(|| make_2d("Background 2D MSAA", 4));
 
         // ── Cubemap BGL (uniform + texture_cube + sampler) ──
         let bgl_cubemap = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -190,27 +203,32 @@ impl BgPass {
             bind_group_layouts: &[Some(&bgl_cubemap)],
             immediate_size: 0,
         });
-        let pipeline_cubemap = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Background Cubemap"),
-            layout: Some(&layout_cubemap),
-            vertex: wgpu::VertexState {
-                module: &shader_cube, entry_point: Some("vs_main"),
-                buffers: &[], compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader_cube, entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState { count: 1, ..Default::default() },
-            multiview_mask: None, cache: None,
-        });
+        let make_cubemap = |label: &str, sample_count: u32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout_cubemap),
+                vertex: wgpu::VertexState {
+                    module: &shader_cube, entry_point: Some("vs_main"),
+                    buffers: &[], compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader_cube, entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+                multiview_mask: None, cache: None,
+            })
+        };
+        let pipeline_cubemap = make_cubemap("Background Cubemap", 1);
+        let pipeline_cubemap_msaa =
+            msaa_supported.then(|| make_cubemap("Background Cubemap MSAA", 4));
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Bg Uniforms"),
@@ -242,8 +260,8 @@ impl BgPass {
         let (fallback_cube_tex, fallback_cube_view) = make_white_cube(device, queue, 1, 1);
 
         Self {
-            pipeline_2d, bgl_2d,
-            pipeline_cubemap, bgl_cubemap,
+            pipeline_2d, pipeline_2d_msaa, bgl_2d,
+            pipeline_cubemap, pipeline_cubemap_msaa, bgl_cubemap,
             uniform_buf,
             image_view: None, image_dims: (1, 1),
             sampler_clamp, sampler_repeat,
@@ -311,6 +329,7 @@ impl BgPass {
         screen_h: u32,
         camera_inv_proj: glam::Mat4,
         scene_region: crate::viewport::ViewportRect,
+        sample_count: u32,
     ) {
         let mode = match settings.mode {
             BgMode::VerticalGradient => 0u32,
@@ -373,7 +392,10 @@ impl BgPass {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler_clamp) },
                 ],
             });
-            pass.set_pipeline(&self.pipeline_cubemap);
+            pass.set_pipeline(match (sample_count > 1, self.pipeline_cubemap_msaa.as_ref()) {
+                (true, Some(msaa)) => msaa,
+                _ => &self.pipeline_cubemap,
+            });
             pass.set_bind_group(0, &bg, &[]);
         } else {
             let img_view = self.image_view.as_ref().unwrap_or(&self.fallback_2d_view);
@@ -387,7 +409,10 @@ impl BgPass {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
                 ],
             });
-            pass.set_pipeline(&self.pipeline_2d);
+            pass.set_pipeline(match (sample_count > 1, self.pipeline_2d_msaa.as_ref()) {
+                (true, Some(msaa)) => msaa,
+                _ => &self.pipeline_2d,
+            });
             pass.set_bind_group(0, &bg, &[]);
         }
         pass.draw(0..3, 0..1);

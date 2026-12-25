@@ -54,9 +54,11 @@ impl super::Renderer {
         // Save and disable both so execute_passes renders directly to the offscreen surface.
         let saved_ldr_fxaa = self.enable_ldr_fxaa;
         let saved_ldr_smaa = self.enable_ldr_smaa;
+        let saved_ldr_msaa = self.enable_ldr_msaa;
         let saved_hdr = self.hdr_post_processing;
         self.enable_ldr_fxaa = false;
         self.enable_ldr_smaa = false;
+        self.enable_ldr_msaa = false;
         self.hdr_post_processing = false;
 
         let stats = self.render_draw_calls_core(
@@ -73,6 +75,7 @@ impl super::Renderer {
         self.hdr_post_processing = saved_hdr;
         self.enable_ldr_fxaa = saved_ldr_fxaa;
         self.enable_ldr_smaa = saved_ldr_smaa;
+        self.enable_ldr_msaa = saved_ldr_msaa;
 
         // Restore original depth + intermediate textures (the downscaled depth
         // and its views go back into the interaction cache for reuse).
@@ -171,11 +174,13 @@ impl super::Renderer {
         let saved_hdr = self.hdr_post_processing;
         let saved_fxaa = self.enable_ldr_fxaa;
         let saved_smaa = self.enable_ldr_smaa;
+        let saved_msaa = self.enable_ldr_msaa;
         let saved_hud = self.hud_enabled;
         let saved_hzb = self.gpu.hzb.take();
 
         self.hdr_post_processing = false;
         self.enable_ldr_smaa = false;
+        self.enable_ldr_msaa = false;
         self.enable_ldr_fxaa = true;
         self.hud_enabled = false;
 
@@ -201,6 +206,7 @@ impl super::Renderer {
         self.hdr_post_processing = saved_hdr;
         self.enable_ldr_fxaa = saved_fxaa;
         self.enable_ldr_smaa = saved_smaa;
+        self.enable_ldr_msaa = saved_msaa;
         self.hud_enabled = saved_hud;
         self.gpu.hzb = saved_hzb;
         stats
@@ -440,12 +446,14 @@ impl super::Renderer {
         let saved_hdr = self.hdr_post_processing;
         let saved_fxaa = self.enable_ldr_fxaa;
         let saved_smaa = self.enable_ldr_smaa;
+        let saved_msaa = self.enable_ldr_msaa;
         let saved_hud = self.hud_enabled;
         let saved_hzb = self.gpu.hzb.take();
         // Offscreen exports always run the LDR FXAA film path; it is sized to the
         // requested capture extent instead of the swapchain extent.
         self.hdr_post_processing = false;
         self.enable_ldr_smaa = false;
+        self.enable_ldr_msaa = false;
         self.enable_ldr_fxaa = true;
         self.hud_enabled = false;
         if let Some(ref baker) = self.gpu.hzb_baker {
@@ -459,6 +467,7 @@ impl super::Renderer {
         self.hdr_post_processing = saved_hdr;
         self.enable_ldr_fxaa = saved_fxaa;
         self.enable_ldr_smaa = saved_smaa;
+        self.enable_ldr_msaa = saved_msaa;
         self.hud_enabled = saved_hud;
         self.gpu.hzb = saved_hzb;
 

@@ -271,6 +271,12 @@ pub(crate) struct GpuInternals {
     /// R8 edge mask produced by SMAA edge detection for the LDR film path.
     pub smaa_edge_tex: Option<wgpu::Texture>,
     pub smaa_edge_view: Option<wgpu::TextureView>,
+    /// 4x multisampled scene color target (resolved into the LDR shade/swapchain view).
+    pub msaa_color_tex: Option<wgpu::Texture>,
+    pub msaa_color_view: Option<wgpu::TextureView>,
+    /// 4x multisampled scene depth/stencil target.
+    pub msaa_depth_tex: Option<wgpu::Texture>,
+    pub msaa_depth_view: Option<wgpu::TextureView>,
     /// Last scene film (pre-egui) for UiOnly frames.
     pub ui_retain_tex: Option<wgpu::Texture>,
     pub ui_retain_view: Option<wgpu::TextureView>,

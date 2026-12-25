@@ -49,12 +49,29 @@ pub(crate) fn execute_passes(
         renderer.ensure_post_fx_targets();
     }
     let on_swapchain = matches!(presentation, FramePresentation::Swapchain);
-    let use_ldr_smaa = !renderer.hdr_post_processing && renderer.enable_ldr_smaa;
-    let use_ldr_fxaa = !renderer.hdr_post_processing && renderer.enable_ldr_fxaa && !use_ldr_smaa;
+    let use_ldr_msaa = renderer.msaa_active();
+    if use_ldr_msaa {
+        renderer.ensure_msaa_targets();
+    }
+    let msaa_color_view = if use_ldr_msaa {
+        renderer.gpu.msaa_color_view.clone()
+    } else {
+        None
+    };
+    let msaa_depth_view = if use_ldr_msaa {
+        renderer.gpu.msaa_depth_view.clone()
+    } else {
+        None
+    };
+    let use_ldr_smaa = !renderer.hdr_post_processing && renderer.enable_ldr_smaa && !use_ldr_msaa;
+    let use_ldr_fxaa =
+        !renderer.hdr_post_processing && renderer.enable_ldr_fxaa && !use_ldr_smaa && !use_ldr_msaa;
     let need_comp_film = on_swapchain && renderer.compositor_needs_ldr_film();
-    // LDR anti-aliasing runs through the shade-film path for every presentation
-    // target so offscreen captures (render_to_image / viewport textures) are AA'd too.
-    let use_ldr_film = !renderer.hdr_post_processing && (use_ldr_fxaa || use_ldr_smaa || need_comp_film);
+    // LDR anti-aliasing (FXAA / SMAA / MSAA resolve) runs through the shade-film
+    // path for every presentation target so offscreen captures and viewport
+    // textures are anti-aliased too.
+    let use_ldr_film =
+        !renderer.hdr_post_processing && (use_ldr_fxaa || use_ldr_smaa || use_ldr_msaa || need_comp_film);
     if use_ldr_film {
         renderer.ensure_ldr_shade_target();
     }
@@ -98,6 +115,8 @@ pub(crate) fn execute_passes(
         shade_view,
         &depth_view,
         &depth_read_view,
+        msaa_color_view.as_ref(),
+        msaa_depth_view.as_ref(),
         ew,
         eh,
         pass_vp,

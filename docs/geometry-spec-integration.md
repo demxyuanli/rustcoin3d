@@ -310,6 +310,71 @@ match engine.submit_refinement_response(resp) {
 
 建议：worker 侧只保留每个节点的最新请求（或直接依赖 runtime 的请求覆盖语义），避免长队列堆积；宿主在 `pending_request_count() > 0` 期间保持 `continuous_redraw = true` 以尽快消费响应。
 
+#### 3.3.5 内置 STEP B-Rep 导入（dogs）
+
+`rc3d_io::parse_step_file` / `parse_step_file_with_options` 通过 `dogs`（OCCT 移植）的 `occt-exchange` 与 `occt-topo` 在同一进程内完成 STEP 加载与网格化，`rc3d_io::import_file` 对 `.step` / `.stp` 自动走该路径：
+
+- `parse_step_model` 用 `read_step_file` 解析文档并保留 `BRepModel` / `TopoShape` / XCAF 样式，供需要建模、验证或选择的宿主继续持有。
+- 偏差由 `StepDeflection` 描述并提前校验：`Prs3dHeuristic`（OCCT `Prs3d::GetDeflection` 包围盒启发式，默认）、`Absolute(value)`、`BBoxRelative(coef)`；`resolve_step_deflection` 可对单个 `TopoShape` 求值。
+- 转换入口公开且与场景导入共用同一实现：`convert_shape_to_geometry_spec`（裸 `TopoShape`，无样式时使用 `fallback_style_color`）、`convert_model_shape_to_geometry_spec` / `convert_model_shape_with_deflection`（保留 XCAF 面样式与材质标签，可由调用方传入模型级统一偏差）。返回 `ConvertedShape { spec, materials, stats }`，其中 `stats` 含偏差、面数、缺失面索引、顶点/三角形/parts/材质数量、边统计（`wire_segments` / `unique_edges` / `duplicate_edges_removed`）与分阶段耗时。
+- `StepImportOptions` 统一参数：`deflection`、`refinement_mode`（`Static` / `ScreenSpace`）、`edge_dedup_tolerance`（相对偏差，`<= 0` 关闭去重）、`preserve_styles`、`double_sided`、`fallback_style_color`、`fallback_metallic`、`fallback_roughness`，并支持 serde 持久化。
+- 每个 `ModelShape` 输出一个 `IndexedFaceSet` 节点：`tessellate_shape` 逐面三角化，顶点法线由 `compute_vertex_normals` 计算；面样式经 `dispatch_face_styles` 转为独立 `MaterialNode` 调色板，`GeometryPart.material_slot` 指向对应槽位、`face_id` 为内核面序号；`ConvertedShape::into_indexed_face_set` 将文档与调色板一起挂载。
+- `mesh_wireframe` 的折线按焊缝量化去重后写入 `EdgeSetKind::Feature` / `EdgeSource::TopologicalTrim`，由渲染器统一边线管线绘制。
+- `GeometrySpec` 携带 `GeometryFidelity::brep()`、配置的 `RefinementMode` 和 `bounds`，经 `validate()` 后挂到 `IndexedFaceSetNode`；OCCT 的 Z-up 坐标在适配层转为渲染端 Y-up（`[x, z, -y]`）。
+
+`rc3d_engine_api::scene_presentation` 提供可复用、可序列化的 CAD 场景预设，替代导入示例中的私有补全逻辑：
+
+- `ScenePresentationConfig::cad_default()` 组合透视相机、三向平行光与中性哑光材质；`apply_scene_presentation(&mut graph, &config)` 仅在缺失时插入相机/灯光/材质。
+- `SceneCameraPreset`、`LightPreset`（Directional / Point / Spot / Hemisphere）、`MaterialPreset`、`HighContrastPreset` 均可按需覆盖并经 `validate()` 校验；`high_contrast` 负责补充缺失平行光并提升现有灯光/材质下限。
+
+`import_viewer` 直接支持 `file.step` / `file.stp`，`--step-deflection=<value>` 以 `StepDeflection::Absolute` 指定偏差，并通过上述场景预设 API 完成相机、灯光与材质补全。`--step-refine=off|sync|async`（默认 `off`）启用 STEP 屏幕空间重网格：`sync` 用 `bind_brep_shape` 共享 `Arc<StepRefinementSession>`，`async` 用 `bind_async` 加 `RefinementBridge` 将请求/响应投递给持有会话的 worker 线程；`--step-min-scale=<scale>` 配置最小偏差比例。
+
+STEP 屏幕空间重网格复用同一套转换与运行时状态机，worker 不再自行计算偏差、去重边线或维护过期队列：
+
+```rust
+use rc3d_core::geometry_spec::{
+    GeometrySpecRequestDocument, GeometrySpecResponseDocument, RefinementMode,
+};
+use rc3d_io::{
+    parse_step_file_with_session, StepRefinementOptions, StepRefinementSession,
+};
+
+// One parse yields the initial ScreenSpace scene plus a session that owns the
+// parsed BRepModel / TopoShape / XCAF styles.
+let options = StepRefinementOptions::default(); // import: Prs3d heuristic, min_deflection_scale: 0.1
+let (graph, session) = parse_step_file_with_session(path, options)?;
+
+// Async runtime binding: one node per converted shape.
+engine.geometry_refinement_mut().bind_async(ifs_node);
+
+// Worker loop: transport only.
+fn worker_loop(
+    request_rx: std::sync::mpsc::Receiver<GeometrySpecRequestDocument>,
+    response_tx: std::sync::mpsc::Sender<GeometrySpecResponseDocument>,
+    session: StepRefinementSession,
+) {
+    while let Ok(req) = request_rx.recv() {
+        match session.handle_request(&req) {
+            Ok(resp) => {
+                let _ = response_tx.send(resp);
+            }
+            Err(err) => log::warn!("B-Rep refinement failed: {err}"),
+        }
+    }
+}
+
+// In-process alternative for a single node (session shared via Arc for multiple nodes).
+let session = std::sync::Arc::new(StepRefinementSession::from_model(model, StepRefinementOptions::default())?);
+let spec_id = session.spec_id_for_shape(0).expect("shape 0");
+engine.geometry_refinement_mut().bind_brep_shape(ifs_node, spec_id, session);
+```
+
+- `StepRefinementSession::from_model` / `from_shape` 缓存每个 `spec_id` 的作者偏差（模型级解析，与 `parse_step_file_with_options` 一致）和渲染空间锚点（形状包围盒中心，可用 `anchor_override` 覆盖）。
+- `refine_request` 使用 `GeometrySpecRequest::screen_space_deflection(anchor, base_deflection, min_deflection_scale)` 求新偏差，偏差始终位于 `[base * min_scale, base]`；随后调用 `convert_*_with_deflection` 复用面三角化、法线、XCAF 样式调色板与边线量化去重，并写入 `RefinementMode::ScreenSpace` 与由 `view_key` / `policy_key` / 偏差推导的确定性 `source_revision`。
+- 传输层使用 `serialize_geometry_spec_request` / `parse_geometry_spec_request_json` 与对应响应编解码（或文件编解码），worker 只负责 `session.handle_request(&req)`。
+- 同步路径由 `GeometryRefinementRuntime::bind_brep_shape(node, spec_id, Arc<StepRefinementSession>)` 提供，失败时保留当前文档。
+- `crates/rc3d-examples/examples/step_refine_viewer.rs` 是上述异步 worker 路径的端到端示例：`parse_step_file_with_session` 解析一次，遍历 `RefinementMode::ScreenSpace` 节点后 `bind_async`，每帧 `take_refinement_requests` 投递给持有 `StepRefinementSession` 的 worker 线程，并用 `submit_refinement_response` 回灌结果（支持 `--step-deflection=<value>`、`--step-min-scale=<scale>`、`--high-contrast=on|off`）。
+
 ## 4. 离散网格接入
 
 ### 4.1 导入器路径（STL / OBJ / glTF / FBX）

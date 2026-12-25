@@ -170,6 +170,7 @@
   "feat.fog": "Volumetric fog",
   "feat.fxaa": "LDR FXAA",
   "feat.smaa": "LDR SMAA",
+  "feat.msaa": "LDR MSAA 4x",
   "feat.cluster": "Cluster lights",
   "feat.omni": "Omni shadows",
   "feat.gpu_cull": "GPU frustum cull",

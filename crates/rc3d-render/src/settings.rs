@@ -47,6 +47,8 @@ pub struct PostEffectSettings {
     pub volumetric_fog: bool,
     pub ldr_fxaa: bool,
     pub ldr_smaa: bool,
+    /// 4x hardware MSAA on the live LDR shade target (mutually exclusive with FXAA/SMAA).
+    pub ldr_msaa: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +94,9 @@ impl Default for PostEffectSettings {
             volumetric_fog: false,
             ldr_fxaa: true,
             ldr_smaa: false,
+            // MSAA 4x is preferred when supported; FXAA stays enabled above as
+            // the fallback for adapters without 4x multisample support.
+            ldr_msaa: true,
         }
     }
 }

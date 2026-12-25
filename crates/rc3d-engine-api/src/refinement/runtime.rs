@@ -1,186 +1,31 @@
-//! Runtime screen-space refinement loop for GeometrySpec-backed scene nodes.
-//!
-//! The renderer consumes only decoded GeometrySpec data. This runtime lives in
-//! the composition layer (`rc3d-engine-api`):
-//! - observes camera changes (single or multi-viewport) and camera settle,
-//! - produces plain-data [`GeometrySpecRequestDocument`] values,
-//! - resolves them either synchronously (in-process closure/NURBS adapter) or
-//!   asynchronously through a request/response queue for worker threads, IPC,
-//!   pipes or files,
-//! - validates and writes refined [`GeometrySpec`] documents back into the
-//!   scene graph, reporting retired revisions so render caches can reclaim them.
-//!
-//! No renderer type or trait is involved.
+//! Binding registry, camera-settle state machine and request queue.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use rc3d_core::fidelity::FidelityPolicy;
 use rc3d_core::geometry_spec::{
-    GeometrySpec, GeometrySpecError, GeometrySpecRequest, GeometrySpecRequestDocument,
-    GeometrySpecResponseDocument, RefinementMode,
+    GeometrySpec, GeometrySpecRequest, GeometrySpecRequestDocument, GeometrySpecResponseDocument,
 };
 use rc3d_core::math::{Mat4, Vec3};
 use rc3d_core::NodeId;
 use rc3d_nurbs::{NurbsGeometrySpecBuilder, NurbsRenderSurface};
-use rc3d_render::viewport::ViewportLayout;
-use rc3d_scene::node_data::NodeData;
-use rc3d_scene::node_entry::dirty_flags::GEOMETRY;
 use rc3d_scene::traversal::{ChildPolicy, SceneVisitor, SeparatorPolicy, TraversalMatrices};
 use rc3d_scene::{NodeEntry, SceneGraph};
 
-/// Camera snapshot used to build data-only refinement requests.
-#[derive(Clone, Copy, Debug)]
-pub struct RefinementCamera {
-    pub view: Mat4,
-    pub projection: Mat4,
-    pub camera_pos: Vec3,
-    pub viewport: (f32, f32),
-    pub light_dir: Vec3,
-}
-
-impl RefinementCamera {
-    pub fn view_projection(&self) -> Mat4 {
-        self.projection * self.view
-    }
-}
-
-/// First directional light direction in the scene, or a stable fallback.
-pub fn scene_light_direction(graph: &SceneGraph) -> Vec3 {
-    let mut found: Option<Vec3> = None;
-    for root in graph.roots() {
-        visit_scene_nodes(graph, *root, &mut |_node, entry| {
-            if found.is_some() {
-                return;
-            }
-            if let NodeData::DirectionalLight(light) = &entry.data {
-                let d = light.direction;
-                if d.length_squared() > 1e-12 {
-                    found = Some(d.normalize());
-                }
-            }
-        });
-        if found.is_some() {
-            break;
-        }
-    }
-    found.unwrap_or_else(|| Vec3::new(-0.5, -1.0, -0.3).normalize())
-}
-
-/// Build a request camera snapshot from one camera node in the scene graph.
-pub fn camera_from_node(
-    graph: &SceneGraph,
-    camera_node: NodeId,
-    viewport: (f32, f32),
-    light_dir: Vec3,
-) -> Option<RefinementCamera> {
-    let entry = graph.get(camera_node)?;
-    match &entry.data {
-        NodeData::PerspectiveCamera(cam) => Some(RefinementCamera {
-            view: cam.view_matrix(),
-            projection: cam.projection_matrix(),
-            camera_pos: cam.position,
-            viewport,
-            light_dir,
-        }),
-        NodeData::OrthographicCamera(cam) => Some(RefinementCamera {
-            view: cam.view_matrix(),
-            projection: cam.projection_matrix(),
-            camera_pos: cam.position,
-            viewport,
-            light_dir,
-        }),
-        _ => None,
-    }
-}
-
-/// Collect the first scene camera into a request camera snapshot.
-pub fn scene_refinement_camera(
-    graph: &SceneGraph,
-    viewport: (f32, f32),
-) -> Option<RefinementCamera> {
-    let light_dir = scene_light_direction(graph);
-    let mut camera_node: Option<NodeId> = None;
-    for root in graph.roots() {
-        visit_scene_nodes(graph, *root, &mut |node, entry| {
-            if camera_node.is_some() {
-                return;
-            }
-            if matches!(
-                entry.data,
-                NodeData::PerspectiveCamera(_) | NodeData::OrthographicCamera(_)
-            ) {
-                camera_node = Some(node);
-            }
-        });
-        if camera_node.is_some() {
-            break;
-        }
-    }
-    camera_from_node(graph, camera_node?, viewport, light_dir)
-}
-
-/// Collect one refinement camera per layout viewport, falling back to the
-/// first scene camera when no viewport cameras are bound.
-pub fn layout_refinement_cameras(
-    graph: &SceneGraph,
-    layout: &ViewportLayout,
-    viewport_cameras: &crate::viewport::ViewportCameraSet,
-) -> Vec<RefinementCamera> {
-    let light_dir = scene_light_direction(graph);
-    let mut cameras = Vec::new();
-    let mut seen = HashSet::new();
-    for vp in &layout.viewports {
-        let node = viewport_cameras
-            .find(vp.id)
-            .map(|vc| vc.camera_node)
-            .or(vp.camera_node);
-        let Some(node) = node else {
-            continue;
-        };
-        let size = (vp.rect.width.max(1) as f32, vp.rect.height.max(1) as f32);
-        if let Some(camera) = camera_from_node(graph, node, size, light_dir) {
-            let key = camera_identity_key(&camera);
-            if seen.insert(key) {
-                cameras.push(camera);
-            }
-        }
-    }
-    if cameras.is_empty() {
-        let fallback_viewport = layout
-            .viewports
-            .iter()
-            .find(|vp| vp.is_active)
-            .map(|vp| (vp.rect.width.max(1) as f32, vp.rect.height.max(1) as f32))
-            .unwrap_or_else(|| {
-                (
-                    layout.region.width.max(1) as f32,
-                    layout.region.height.max(1) as f32,
-                )
-            });
-        if let Some(camera) = scene_refinement_camera(graph, fallback_viewport) {
-            cameras.push(camera);
-        }
-    }
-    cameras
-}
-
-fn visit_scene_nodes(graph: &SceneGraph, node: NodeId, f: &mut impl FnMut(NodeId, &NodeEntry)) {
-    let Some(entry) = graph.get(node) else {
-        return;
-    };
-    f(node, entry);
-    let children = entry.children.clone();
-    for child in children {
-        visit_scene_nodes(graph, child, f);
-    }
-}
+use super::apply::{
+    apply_or_reject_returned, apply_refined_spec, node_spec_info, RefinementApplyOutcome,
+};
+use super::camera::{cameras_view_key, RefinementCamera};
 
 type GeometryRefineFn = Box<dyn FnMut(&GeometrySpecRequest) -> GeometrySpec>;
+type GeometryTryRefineFn = Box<dyn FnMut(&GeometrySpecRequest) -> Option<GeometrySpec>>;
 
 enum RefinementProducer {
     Sync(GeometryRefineFn),
+    TrySync(GeometryTryRefineFn),
     Async,
 }
 
@@ -193,80 +38,6 @@ struct RefinementBinding {
 struct PendingRequest {
     node: NodeId,
     spec_id: u64,
-}
-
-/// Result of feeding a geometry-side response back into the runtime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RefinementApplyOutcome {
-    /// A new revision was validated and written into the scene node.
-    Applied {
-        node: NodeId,
-        spec_id: u64,
-        source_revision: u64,
-    },
-    /// The response had identical rendering content; the node was not dirtied.
-    Unchanged { node: NodeId, spec_id: u64 },
-    /// Unknown request id, superseded request, or node no longer matches.
-    Stale,
-    /// Response `spec_id` did not match the refined document.
-    SpecIdMismatch { expected: u64, found: u64 },
-    /// Response document failed [`GeometrySpec::validate`].
-    InvalidSpec(GeometrySpecError),
-}
-
-impl RefinementApplyOutcome {
-    pub fn is_applied(&self) -> bool {
-        matches!(self, Self::Applied { .. })
-    }
-}
-
-struct SpecInfo {
-    spec_id: u64,
-    source_revision: u64,
-    content_hash: u64,
-    aabb: rc3d_core::Aabb,
-}
-
-fn node_spec_info(graph: &SceneGraph, node: NodeId) -> Option<SpecInfo> {
-    let entry = graph.get(node)?;
-    let NodeData::IndexedFaceSet(ifs) = &entry.data else {
-        return None;
-    };
-    let spec = ifs.geometry_spec.as_ref()?;
-    if spec.refinement != RefinementMode::ScreenSpace {
-        return None;
-    }
-    Some(SpecInfo {
-        spec_id: spec.spec_id,
-        source_revision: spec.source_revision,
-        content_hash: spec.content_hash(),
-        aabb: spec.aabb(),
-    })
-}
-
-fn apply_or_reject_returned(
-    info: &SpecInfo,
-    mut returned: GeometrySpec,
-) -> Result<Option<GeometrySpec>, RefinementApplyOutcome> {
-    if let Err(err) = returned.validate() {
-        return Err(RefinementApplyOutcome::InvalidSpec(err));
-    }
-    if returned.spec_id == 0 {
-        returned.spec_id = info.spec_id;
-    } else if returned.spec_id != info.spec_id {
-        return Err(RefinementApplyOutcome::SpecIdMismatch {
-            expected: info.spec_id,
-            found: returned.spec_id,
-        });
-    }
-    if returned.content_hash() == info.content_hash {
-        return Ok(None);
-    }
-    if returned.source_revision == info.source_revision {
-        returned.source_revision = info.source_revision.wrapping_add(1);
-        returned.invalidate_key_cache();
-    }
-    Ok(Some(returned))
 }
 
 /// Owns the registered geometry-side adapters, asynchronous request queue and
@@ -358,6 +129,47 @@ impl GeometryRefinementRuntime {
                 pending_request: None,
             },
         );
+    }
+
+    /// Register a fallible synchronous geometry-side closure. Returning `None`
+    /// leaves the current scene document untouched.
+    pub fn bind_try_refiner<F>(&mut self, node: NodeId, refine: F)
+    where
+        F: FnMut(&GeometrySpecRequest) -> Option<GeometrySpec> + 'static,
+    {
+        self.unbind(node);
+        self.bindings.insert(
+            node,
+            RefinementBinding {
+                producer: RefinementProducer::TrySync(Box::new(refine)),
+                last_request_key: None,
+                pending_request: None,
+            },
+        );
+    }
+
+    /// Bind a B-Rep shape from a shared [`rc3d_io::StepRefinementSession`] for
+    /// synchronous in-process screen-space refinement.
+    ///
+    /// The closure delegates all deflection, tessellation, style and revision
+    /// work to the session (`refine_request`); failures leave the node's
+    /// current document unchanged.
+    pub fn bind_brep_shape(
+        &mut self,
+        node: NodeId,
+        spec_id: u64,
+        session: Arc<rc3d_io::StepRefinementSession>,
+    ) {
+        self.bind_try_refiner(node, move |request| {
+            match session.refine_request(spec_id, request) {
+                Ok(Some(converted)) => Some(converted.spec),
+                Ok(None) => None,
+                Err(err) => {
+                    log::warn!("B-Rep refinement failed for spec {spec_id}: {err}");
+                    None
+                }
+            }
+        });
     }
 
     /// Register a node whose refinement requests are dispatched through the
@@ -560,6 +372,7 @@ impl GeometryRefinementRuntime {
             };
             enum Action {
                 Sync(GeometrySpec),
+                TrySync(Option<GeometrySpec>),
                 Async,
             }
             let action = {
@@ -571,6 +384,7 @@ impl GeometryRefinementRuntime {
                 }
                 match &mut binding.producer {
                     RefinementProducer::Sync(refine) => Action::Sync(refine(&request)),
+                    RefinementProducer::TrySync(refine) => Action::TrySync(refine(&request)),
                     RefinementProducer::Async => {
                         binding.last_request_key = Some(signature);
                         Action::Async
@@ -590,6 +404,25 @@ impl GeometryRefinementRuntime {
                         }
                         Ok(None) => {}
                         Err(_) => {}
+                    }
+                    if let Some(binding) = self.bindings.get_mut(&node) {
+                        binding.last_request_key = Some(signature);
+                    }
+                }
+                Action::TrySync(returned) => {
+                    if let Some(returned) = returned {
+                        match apply_or_reject_returned(&info, returned) {
+                            Ok(Some(spec)) => {
+                                let revision = spec.source_revision;
+                                let spec_id = spec.spec_id;
+                                if apply_refined_spec(graph, node, spec) {
+                                    self.retired_revisions.push((spec_id, revision));
+                                    self.last_refined += 1;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {}
+                        }
                     }
                     if let Some(binding) = self.bindings.get_mut(&node) {
                         binding.last_request_key = Some(signature);
@@ -757,35 +590,6 @@ fn camera_sees_aabb(camera: &RefinementCamera, model: Mat4, aabb: &rc3d_core::Aa
         || min_ndc[2] > MARGIN)
 }
 
-fn quantized_mat4_hash(m: &Mat4, h: &mut impl Hasher) {
-    const Q: f32 = 1.0e-4;
-    for v in m.to_cols_array() {
-        ((v / Q).round() as i64).hash(h);
-    }
-}
-
-fn camera_identity_key(camera: &RefinementCamera) -> u64 {
-    let mut h = DefaultHasher::new();
-    quantized_mat4_hash(&camera.view, &mut h);
-    quantized_mat4_hash(&camera.projection, &mut h);
-    for c in camera.camera_pos.to_array() {
-        ((c / 1.0e-4).round() as i64).hash(&mut h);
-    }
-    ((camera.viewport.0 / 16.0).round() as i64).hash(&mut h);
-    ((camera.viewport.1 / 16.0).round() as i64).hash(&mut h);
-    h.finish()
-}
-
-fn cameras_view_key(cameras: &[RefinementCamera], quality_scale: f32) -> u64 {
-    let mut h = DefaultHasher::new();
-    cameras.len().hash(&mut h);
-    for camera in cameras {
-        camera_identity_key(camera).hash(&mut h);
-    }
-    quality_scale.to_bits().hash(&mut h);
-    h.finish()
-}
-
 fn request_signature(request: &GeometrySpecRequest) -> u64 {
     let mut h = DefaultHasher::new();
     request.view_key().hash(&mut h);
@@ -852,82 +656,4 @@ impl SceneVisitor for ModelMatrixProbe<'_> {
         }
         ChildPolicy::Recurse
     }
-}
-
-/// Write a refined document back into the scene node, keeping legacy mirror
-/// fields and same-scope legacy property siblings in sync.
-pub fn apply_refined_spec(graph: &mut SceneGraph, node: NodeId, spec: GeometrySpec) -> bool {
-    if spec.validate().is_err() {
-        return false;
-    }
-    let coord_index: Vec<i32> = spec
-        .indices
-        .chunks_exact(3)
-        .flat_map(|tri| [tri[0] as i32, tri[1] as i32, tri[2] as i32, -1])
-        .collect();
-    let positions: Vec<Vec3> = spec
-        .vertices
-        .iter()
-        .map(|v| Vec3::from_array(v.position))
-        .collect();
-    let normals: Vec<Vec3> = spec
-        .vertices
-        .iter()
-        .map(|v| Vec3::from_array(v.normal))
-        .collect();
-    let uvs: Vec<[f32; 2]> = spec.vertices.iter().map(|v| v.texcoord).collect();
-    let feature_edges = spec.feature_edges();
-    let wire_edges = spec.wire_edges();
-    let fidelity = spec.fidelity;
-
-    let Some(entry) = graph.get_mut(node) else {
-        return false;
-    };
-    let NodeData::IndexedFaceSet(ifs) = &mut entry.data else {
-        return false;
-    };
-    ifs.coord_index = coord_index;
-    ifs.fidelity = Some(fidelity);
-    ifs.feature_edges = feature_edges;
-    ifs.wire_edges = wire_edges;
-    ifs.geometry_spec = Some(spec);
-    entry.dirty_flags |= GEOMETRY;
-    let parent = entry.parent;
-
-    if let Some(parent_id) = parent {
-        let siblings: Vec<NodeId> = graph
-            .get(parent_id)
-            .map(|e| e.children.clone())
-            .unwrap_or_default();
-        let mut updated_coord = false;
-        let mut updated_normal = false;
-        let mut updated_tex = false;
-        for sibling in siblings {
-            if sibling == node {
-                continue;
-            }
-            let Some(sibling_entry) = graph.get_mut(sibling) else {
-                continue;
-            };
-            match &mut sibling_entry.data {
-                NodeData::Coordinate3(coord) if !updated_coord => {
-                    coord.point = positions.clone();
-                    sibling_entry.dirty_flags |= GEOMETRY;
-                    updated_coord = true;
-                }
-                NodeData::Normal(normal) if !updated_normal => {
-                    normal.vector = normals.clone();
-                    sibling_entry.dirty_flags |= GEOMETRY;
-                    updated_normal = true;
-                }
-                NodeData::TextureCoordinate2(tex) if !updated_tex => {
-                    tex.point = uvs.clone();
-                    sibling_entry.dirty_flags |= GEOMETRY;
-                    updated_tex = true;
-                }
-                _ => {}
-            }
-        }
-    }
-    true
 }

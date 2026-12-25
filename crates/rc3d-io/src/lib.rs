@@ -1,12 +1,15 @@
 //! # rc3d-io — File Format Import/Export
 //!
-//! Minimal I/O layer: B-Rep binary serialization and basic mesh export.
-//! Geometry parsing (STEP, IGES) has been removed.
+//! Mesh and CAD exchange layer: STL/OBJ/glTF/FBX import, GeometrySpec
+//! transport codecs, and STEP B-Rep import through the dogs kernel.
 
 pub mod fbx;
 pub mod geometry_spec;
 pub mod gltf;
 pub mod obj;
+pub mod step;
+pub mod step_refine;
+pub mod step_style;
 pub mod stl;
 mod draco;
 mod ktx2;
@@ -25,6 +28,19 @@ pub use geometry_spec::{
 pub use gltf::{parse_gltf_file, GltfError};
 pub use obj::{
     parse_obj, parse_obj_file, serialize_obj_from_spec, write_obj_spec, ObjError,
+};
+pub use step::{
+    convert_model_shape_to_geometry_spec, convert_model_shape_with_deflection,
+    convert_shape_to_geometry_spec, convert_shape_to_geometry_spec_with_styles,
+    convert_shape_with_deflection, convert_shape_with_deflection_and_styles, parse_step_file,
+    parse_step_file_with_options, parse_step_model, resolve_step_deflection, step_shape_spec_id,
+    BRepModel, ConvertedShape, EdgeStats, ModelShape, ShapeConversionStats, StepDeflection,
+    StepError, StepImportOptions, TopoShape,
+};
+pub use step_style::{snapshot_model_styles, ShapeStyleSnapshot};
+pub use step_refine::{
+    parse_step_file_with_session, screen_space_step_deflection, step_refinement_revision,
+    StepRefinementOptions, StepRefinementSession,
 };
 pub use stl::{
     parse_stl, parse_stl_file, parse_stl_triangles, write_ascii_stl, write_ascii_stl_spec,
@@ -46,6 +62,8 @@ pub enum ImportError {
     Gltf(#[from] GltfError),
     #[error("FBX error: {0}")]
     Fbx(#[from] FbxError),
+    #[error("STEP error: {0}")]
+    Step(#[from] StepError),
     #[error("Unknown format: {0}")]
     UnknownFormat(String),
 }
@@ -61,6 +79,7 @@ pub fn import_file(path: &Path) -> Result<SceneGraph, ImportError> {
         "obj" => Ok(parse_obj_file(path)?),
         "gltf" | "glb" => Ok(parse_gltf_file(path)?),
         "fbx" => Ok(parse_fbx_file(path)?),
+        "step" | "stp" => Ok(parse_step_file(path)?),
         _ => Err(ImportError::UnknownFormat(ext)),
     }
 }

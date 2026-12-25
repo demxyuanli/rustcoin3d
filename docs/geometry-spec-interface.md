@@ -294,6 +294,25 @@ pub struct GeometrySpecKey {
 
 STL / OBJ / glTF / FBX 导入器在导入时构建并附加 spec；OBJ 保留 `vn` 法线、UV 与 `usemtl` 材质槽。
 
+### 3.4 STEP / B-Rep 导入与屏幕空间重网格（`rc3d-io/src/step.rs`、`step_refine.rs`）
+
+| API | 说明 |
+|---|---|
+| `StepDeflection::{Prs3dHeuristic, Absolute, BBoxRelative}` / `resolve_step_deflection(mode, &TopoShape)` | 偏差模式与单形状求值；`Prs3dHeuristic` 对应 OCCT `Prs3d::GetDeflection` |
+| `StepImportOptions` | `deflection`、`refinement_mode`、`edge_dedup_tolerance`、`preserve_styles`、`double_sided`、`fallback_style_color` / `fallback_metallic` / `fallback_roughness`；`validate()` 校验范围，支持 serde |
+| `parse_step_model(path) -> Result<BRepModel, StepError>` | 解析并保留 `BRepModel` / `TopoShape` / XCAF 样式 |
+| `convert_shape_to_geometry_spec` / `convert_shape_with_deflection` | 裸 `TopoShape` 转换（无 XCAF 样式，使用回退样式） |
+| `convert_shape_to_geometry_spec_with_styles` / `convert_shape_with_deflection_and_styles` | 裸 `TopoShape` + 可移植 `ShapeStyleSnapshot` 转换：按 `faces_of(shape)` 顺序为每张面映射 `material_slot` 并复用调色板；回退槽材料与 `double_sided` 仍按当前 `StepImportOptions` 求值 |
+| `ShapeStyleSnapshot` / `snapshot_model_styles(model, shape, options)` | 在 STEP 解析阶段提取的可序列化面样式快照（材质调色板、`face_slots`、`default_slot`），可跨 worker IPC 传递并在后续重网格/屏幕空间细化时复用，避免丢弃 XCAF 颜色与 PBR 材质 |
+| `convert_model_shape_to_geometry_spec` / `convert_model_shape_with_deflection` | 保留 XCAF 面样式与材质调色板，可由调用方传入统一偏差 |
+| `ConvertedShape { spec, materials, stats }` / `into_indexed_face_set()` | 转换结果、材质调色板、`ShapeConversionStats`（缺失面、顶点/三角形/parts/材质、`EdgeStats`、分阶段耗时） |
+| `parse_step_file_with_session(path, StepRefinementOptions) -> (SceneGraph, StepRefinementSession)` | 一次解析同时得到 `ScreenSpace` 初始场景与持有内核形状的细化会话 |
+| `StepRefinementSession::{from_model, from_shape, from_shape_with_styles}` | 以模型、单一形状或带 `ShapeStyleSnapshot` 的轮廓构建会话；解析并缓存基础偏差（模型级与 `parse_step_file_with_options` 一致）与每形状包围盒中心锚点；`preserve_styles=true` 时细化保留面材质槽 |
+| `StepRefinementSession::refine_request(spec_id, &GeometrySpecRequest)` | 经 `GeometrySpecRequest::screen_space_deflection` 求新偏差后调用同一转换实现，返回带 `ScreenSpace` 与确定性 `source_revision` 的 `ConvertedShape` |
+| `StepRefinementSession::handle_request(&GeometrySpecRequestDocument)` | 传输层入口：请求文档直接转换为 `GeometrySpecResponseDocument` |
+| `StepRefinementOptions { import, min_deflection_scale, anchor_override }` | 会话配置，支持 serde 与 `validate()` |
+| `screen_space_step_deflection` / `step_refinement_revision` | 偏差与 revision 的公开纯函数 |
+
 ## 4. 渲染侧消费 API（`rc3d-render`）
 
 ### 4.1 `spec_adapter`
@@ -381,6 +400,8 @@ pub enum RefinementApplyOutcome {
 | `settle_frames()` / `set_settle_frames(u32)` | 相机稳定帧数阈值 |
 | `policy()` / `set_policy(FidelityPolicy)` | 请求策略 |
 | `bind_refiner(node, FnMut(&GeometrySpecRequest) -> GeometrySpec + 'static)` | 同步几何适配器闭包 |
+| `bind_try_refiner(node, FnMut(&GeometrySpecRequest) -> Option<GeometrySpec> + 'static)` | 可失败同步适配器；返回 `None` 保留当前文档 |
+| `bind_brep_shape(node, spec_id, Arc<StepRefinementSession>)` | 以 `rc3d_io::StepRefinementSession::refine_request` 为同步适配器，多节点可共享同一会话 |
 | `bind_async(node)` | 异步请求模式：由队列产生 `GeometrySpecRequestDocument`，结果经 `submit_response` 回灌 |
 | `bind_nurbs_surface(node, surface)` / `bind_nurbs_builder(node, builder)` | NURBS 快捷绑定 |
 | `unbind(node)` | 解绑并取消该节点在途请求 |
@@ -420,8 +441,9 @@ pub enum RefinementApplyOutcome {
 | `geometry_refinement_mut() -> &mut GeometryRefinementRuntime` | 绑定、模式、策略配置 |
 | `take_refinement_requests() -> Vec<GeometrySpecRequestDocument>` | 取出异步请求（每帧 `render_with_overlay` 自动驱动 `update_frame_multi`） |
 | `submit_refinement_response(GeometrySpecResponseDocument) -> RefinementApplyOutcome` | 回灌响应，并自动将旧 revision 从 `world.collector.geometry_spec_cache` 回收 |
+| `set_refinement_bridge(RefinementBridge)` / `refinement_bridge: Option<RefinementBridge>` | 安装异步传输桥：`send: FnMut(Vec<GeometrySpecRequestDocument>)` 与 `poll: FnMut() -> Vec<GeometrySpecResponseDocument>`，由渲染循环自动收发，宿主仅保留线程/IPC/文件传输 |
 
-`render_with_overlay` 中每帧顺序为：更新相机节点 -> `layout_refinement_cameras` -> `update_frame_multi` -> 回收 retired revisions -> 场景遍历 -> 提交 GPU。
+`render_with_overlay` 中每帧顺序为：更新相机节点 -> `layout_refinement_cameras` -> `update_frame_multi` -> `RefinementBridge` 发送请求并回灌响应 -> 回收 retired revisions -> 场景遍历 -> 提交 GPU。
 
 ## 6. 文件 / IPC 编解码（`rc3d-io::geometry_spec`）
 

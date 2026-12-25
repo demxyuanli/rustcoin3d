@@ -20,3 +20,4 @@ wgpu = { workspace = true }
 winit = { workspace = true }
 log = { workspace = true }
 pollster = { workspace = true }
+serde = { workspace = true }

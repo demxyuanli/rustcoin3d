@@ -24,6 +24,8 @@ pub(super) fn encode_film(
     shade_view: &wgpu::TextureView,
     depth_view: &wgpu::TextureView,
     depth_read_view: &wgpu::TextureView,
+    msaa_color_view: Option<&wgpu::TextureView>,
+    msaa_depth_view: Option<&wgpu::TextureView>,
     ew: u32,
     eh: u32,
     pass_vp: crate::viewport::ViewportRect,
@@ -34,6 +36,16 @@ pub(super) fn encode_film(
     need_comp_film: bool,
 ) -> FilmEncodeResult {
     renderer.encode_skinning_compute(&mut encoder, ctx.visible, ctx.mesh_handles);
+    let use_msaa = msaa_color_view.is_some() && msaa_depth_view.is_some();
+    let scene_color: &wgpu::TextureView = msaa_color_view.unwrap_or(shade_view);
+    let scene_depth: &wgpu::TextureView = msaa_depth_view.unwrap_or(depth_view);
+    let scene_samples = if use_msaa { 4 } else { 1 };
+    // MSAA attachments require pipelines compiled at sample_count = 4.
+    let scene_pl = if use_msaa {
+        renderer.gpu.pipelines.for_msaa(ctx.depth_reversed_z).clone()
+    } else {
+        scene_pl
+    };
 
     // ── Background pass (gradient / image / solid) ──
     // Transparent overlay tiles: Clear only (no fullscreen bg draw) so unused
@@ -44,7 +56,7 @@ pub(super) fn encode_film(
         let mut clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Overlay transparent clear"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: shade_view,
+                view: scene_color,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -64,7 +76,7 @@ pub(super) fn encode_film(
         });
         pass_vp.apply_to_pass(&mut clear_pass);
     } else if let Some(ref bg) = renderer.gpu.bg_pass {
-        bg.encode(&renderer.device, &renderer.queue, &mut encoder, shade_view, &renderer.gpu.bg_settings, ew, eh, ctx.camera_inv_proj, pass_vp);
+        bg.encode(&renderer.device, &renderer.queue, &mut encoder, scene_color, &renderer.gpu.bg_settings, ew, eh, ctx.camera_inv_proj, pass_vp, scene_samples);
     }
 
     // ── GPU compute culling dispatch ──
@@ -134,6 +146,7 @@ pub(super) fn encode_film(
             .any(|&i| !ctx.visible[i].depth_reversed_z);
 
     let requested_meshlet_hzb_prepass = solid_mode
+        && !use_msaa
         && any_lit
         && !ctx.meshlet_indices.is_empty()
         && renderer.gpu.cluster_renderer.is_some()
@@ -227,8 +240,8 @@ pub(super) fn encode_film(
         pass_solid::pass_solid_and_outline(
             renderer,
             &mut encoder,
-            shade_view,
-            &depth_view,
+            scene_color,
+            scene_depth,
             ctx,
             meshlet_hzb_prepass_done,
             &scene_pl,
@@ -238,8 +251,8 @@ pub(super) fn encode_film(
         if want_section_caps {
             renderer.render_section_caps_from_ctx(
                 &mut encoder,
-                shade_view,
-                &depth_view,
+                scene_color,
+                scene_depth,
                 ctx.visible,
                 ctx.solid_order,
                 ctx.mesh_handles,
@@ -255,18 +268,21 @@ pub(super) fn encode_film(
             pass.encode(
                 &renderer.device,
                 &mut encoder,
-                shade_view,
-                &depth_view,
+                scene_color,
+                scene_depth,
                 ctx.visible,
                 0.0,
                 pass_vp,
+                scene_samples,
             );
         }
     }
 
     // ── Transparent pass: WBOIT (LDR or HDR) or painter's algorithm ──
     if !ctx.transparent_order.is_empty() {
-        if renderer.enable_wboit {
+        // WBOIT composites from single-sample accumulation targets; MSAA frames
+        // use the painter transparency path so blend coverage gets multisampled.
+        if renderer.enable_wboit && !use_msaa {
             renderer.ensure_wboit_targets(ew, eh);
             let wboit_views = renderer.gpu.wboit_targets.as_ref().map(|t| {
                 (t.accum_view.clone(), t.revealage_view.clone())
@@ -278,7 +294,7 @@ pub(super) fn encode_film(
                     &mut encoder,
                     &accum_view,
                     &revealage_view,
-                    &depth_view,
+                    scene_depth,
                     ctx,
                     &scene_pl,
                 );
@@ -288,7 +304,7 @@ pub(super) fn encode_film(
                 pass_transparent::pass_wboit_composite(
                     renderer,
                     &mut encoder,
-                    shade_view,
+                    scene_color,
                     &accum_view,
                     &revealage_view,
                 );
@@ -300,8 +316,8 @@ pub(super) fn encode_film(
             pass_transparent::pass_transparent(
                 renderer,
                 &mut encoder,
-                shade_view,
-                &depth_view,
+                scene_color,
+                scene_depth,
                 ctx,
                 &scene_pl,
             );
@@ -317,7 +333,7 @@ pub(super) fn encode_film(
             if let Some(ref pass) = renderer.gpu.decal_pass {
                 pass.encode(
                     &renderer.device, &renderer.queue, &mut encoder,
-                    shade_view, &depth_view, &ctx.effect_commands.decals, ew, eh,
+                    scene_color, scene_depth, &ctx.effect_commands.decals, ew, eh,
                     pass_vp,
                 );
             }
@@ -325,9 +341,11 @@ pub(super) fn encode_film(
         if !ctx.effect_commands.volumes.is_empty() {
             renderer.ensure_volume_pass();
             if let Some(ref pass) = renderer.gpu.volume_pass {
+                // Volume raymarch binds the single-sample depth view; msaa_active()
+                // disables MSAA for frames carrying volumes so scene_depth matches.
                 pass.encode(
                     &renderer.device, &renderer.queue, &mut encoder,
-                    shade_view, &depth_view, &ctx.effect_commands.volumes, ew, eh,
+                    scene_color, scene_depth, &ctx.effect_commands.volumes, ew, eh,
                     pass_vp,
                 );
             }
@@ -337,7 +355,7 @@ pub(super) fn encode_film(
             if let Some(ref mut pass) = renderer.gpu.point_cloud_pass {
                 pass.encode(
                     &renderer.device, &renderer.queue, &mut encoder,
-                    shade_view, &depth_view, &ctx.effect_commands.point_clouds,
+                    scene_color, scene_depth, &ctx.effect_commands.point_clouds,
                     ctx.scene_vp, ctx.camera_inv_proj, ew, eh,
                     pass_vp,
                 );
@@ -355,8 +373,8 @@ pub(super) fn encode_film(
         pass_hidden::pass_hidden_edges(
             renderer,
             &mut encoder,
-            shade_view,
-            &depth_view,
+            scene_color,
+            scene_depth,
             ctx,
             &scene_pl,
         );
@@ -364,7 +382,7 @@ pub(super) fn encode_film(
     if run_wireframe && !defer_line_overlays {
         #[cfg(feature = "profiler")]
         let _span_wireframe = tracy_client::span!("wireframe");
-        pass_wireframe::pass_wireframe(renderer, &mut encoder, shade_view, &depth_view, ctx, &scene_pl);
+        pass_wireframe::pass_wireframe(renderer, &mut encoder, scene_color, scene_depth, ctx, &scene_pl);
     }
 
     let run_selection_outline = ctx.visible.iter().any(|dc| dc.selected)
@@ -377,7 +395,43 @@ pub(super) fn encode_film(
     if (edge_worthy || has_overlay) && !defer_line_overlays {
         #[cfg(feature = "profiler")]
         let _span_edge = tracy_client::span!("edge");
-        pass_edge::pass_edge_overlay(renderer, &mut encoder, shade_view, &depth_view, ctx, edge_worthy, &scene_pl);
+        pass_edge::pass_edge_overlay(renderer, &mut encoder, scene_color, scene_depth, ctx, edge_worthy, &scene_pl);
+    }
+
+    // Resolve the multisampled scene into the single-sample shade/present target
+    // before single-sample overlays, selection outline, post effects and blits.
+    if use_msaa {
+        let msaa_color = msaa_color_view.expect("MSAA color view");
+        {
+            let _resolve = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("MSAA Resolve"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: msaa_color,
+                    resolve_target: Some(shade_view),
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        // Rebuild the single-sample occlusion depth consumed by overlays drawn
+        // after this function (grid, gizmo, markup, HUD glyphs, SS edges).
+        // Also clears stale depth on frames with no solid geometry.
+        let one_x = renderer.gpu.pipelines.for_depth(ctx.depth_reversed_z).clone();
+        pass_solid::pass_overlay_depth(
+            renderer,
+            &mut encoder,
+            shade_view,
+            &depth_view,
+            ctx,
+            &one_x,
+        );
     }
 
     if run_selection_outline {

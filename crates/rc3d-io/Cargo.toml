@@ -14,7 +14,10 @@ gltf = { version = "1", default-features = false, features = ["import", "KHR_lig
 base64 = "0.22"
 image = { workspace = true }
 fbxcel = { version = "0.9", features = ["writer"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 draco-core = { workspace = true }
 basisu = { workspace = true }
+occt-topo = { path = "../../../dogs/crates/occt-topo" }
+occt-exchange = { path = "../../../dogs/crates/occt-exchange" }
 

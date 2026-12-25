@@ -12,6 +12,7 @@ pub(super) fn build_depth_mode_pipelines(
     section_cap_shader: &wgpu::ShaderModule,
     section_cap_mesh_shader: &wgpu::ShaderModule,
     line_aa_shader: &wgpu::ShaderModule,
+    sample_count: u32,
 ) -> super::DepthModePipelines {
     let stencil_op_keep = |cmp: wgpu::CompareFunction| wgpu::StencilFaceState {
         compare: cmp,
@@ -94,7 +95,7 @@ pub(super) fn build_depth_mode_pipelines(
     };
 
     let ms = wgpu::MultisampleState {
-        count: 1,
+        count: sample_count,
         mask: !0,
         alpha_to_coverage_enabled: false,
     };
@@ -220,6 +221,47 @@ pub(super) fn build_depth_mode_pipelines(
                 format,
                 blend: Some(wgpu::BlendState::REPLACE),
                 write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            depth_compare: Some(depth_cmp_main),
+            bias: fill_bias,
+            ..depth_stencil.clone()
+        }),
+        multisample: ms,
+        multiview_mask: None,
+        cache: None,
+    });
+
+    // Flat depth-only prepass used to rebuild the single-sample occlusion depth
+    // consumed by screen-space overlays (grid, markup, HUD annotation glyphs)
+    // when the main scene renders into a multisampled target.
+    let flat_solid_depth_prepass = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Flat solid depth prepass"),
+        layout: Some(flat_pll),
+        vertex: wgpu::VertexState {
+            module: flat_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(Vertex::desc())],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: flat_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::empty(),
             })],
             compilation_options: Default::default(),
         }),
@@ -646,6 +688,7 @@ pub(super) fn build_depth_mode_pipelines(
         solid_alpha,
         solid_depth_prepass,
         flat_solid,
+        flat_solid_depth_prepass,
         wireframe,
         edge_overlay,
         edge_overlay_aa,

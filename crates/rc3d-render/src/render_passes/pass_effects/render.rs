@@ -9,10 +9,11 @@ pub struct DecalPass {
     pub pipeline: wgpu::RenderPipeline,
     pub sampler: wgpu::Sampler,
     pub params_buf: wgpu::Buffer,
+    pub sample_count: u32,
 }
 
 impl DecalPass {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u32) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Decal Project"),
             source: wgpu::ShaderSource::Wgsl(
@@ -36,7 +37,7 @@ impl DecalPass {
             fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })] }),
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32FloatStencil8, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: wgpu::StencilState::default(), bias: wgpu::DepthBiasState::default() }),
-            multisample: wgpu::MultisampleState { count: 1, ..Default::default() },
+            multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
             multiview_mask: None, cache: None,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -47,7 +48,7 @@ impl DecalPass {
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Decal Params"), size: 256, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        Self { bgl, pipeline, sampler, params_buf }
+        Self { bgl, pipeline, sampler, params_buf, sample_count }
     }
 
     pub fn encode(
@@ -193,10 +194,11 @@ pub struct VolumePass {
     pub pipeline: wgpu::RenderPipeline,
     pub sampler: wgpu::Sampler,
     pub params_buf: wgpu::Buffer,
+    pub sample_count: u32,
 }
 
 impl VolumePass {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u32) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Volume Raymarch"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/volume_raymarch.wgsl").into()),
@@ -219,7 +221,7 @@ impl VolumePass {
             fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })] }),
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32FloatStencil8, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: wgpu::StencilState::default(), bias: wgpu::DepthBiasState::default() }),
-            multisample: wgpu::MultisampleState { count: 1, ..Default::default() }, multiview_mask: None, cache: None,
+            multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() }, multiview_mask: None, cache: None,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Volume Sampler"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
@@ -229,7 +231,7 @@ impl VolumePass {
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Volume Params"), size: 64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        Self { bgl, pipeline, sampler, params_buf }
+        Self { bgl, pipeline, sampler, params_buf, sample_count }
     }
 
     pub fn encode(
@@ -313,10 +315,11 @@ pub struct PointCloudPass {
     pub bgl: wgpu::BindGroupLayout,
     pub pipeline: wgpu::RenderPipeline,
     pub sim: GpuParticleSim,
+    pub sample_count: u32,
 }
 
 impl PointCloudPass {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u32) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Point Cloud"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/point_cloud.wgsl").into()),
@@ -337,10 +340,10 @@ impl PointCloudPass {
             fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })] }),
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32FloatStencil8, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::LessEqual), stencil: wgpu::StencilState::default(), bias: wgpu::DepthBiasState::default() }),
-            multisample: wgpu::MultisampleState { count: 1, ..Default::default() },
+            multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
             multiview_mask: None, cache: None,
         });
-        Self { bgl, pipeline, sim: GpuParticleSim::new(device) }
+        Self { bgl, pipeline, sim: GpuParticleSim::new(device), sample_count }
     }
 
     pub fn encode(

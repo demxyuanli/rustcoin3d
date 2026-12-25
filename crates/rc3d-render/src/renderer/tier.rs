@@ -123,7 +123,7 @@ impl super::Renderer {
         self.tier_wants_shadow = cfg.shadows;
         self.tier_wants_edges = cfg.edges;
         self.enable_taa = cfg.taa;
-        self.enable_ldr_fxaa = cfg.fxaa && !cfg.taa && !self.enable_ldr_smaa;
+        self.enable_ldr_fxaa = cfg.fxaa && !cfg.taa && !self.enable_ldr_smaa && !self.enable_ldr_msaa;
         self.enable_ssao = cfg.ssao;
         self.enable_bloom = false;
         self.enable_motion_blur = cfg.motion_blur && self.gpu.motion_blur.is_some();
@@ -201,7 +201,7 @@ impl super::Renderer {
         }
         self.enable_ssao = look.ssao;
         self.enable_taa = look.taa;
-        self.enable_ldr_fxaa = look.fxaa && !look.taa && !self.enable_ldr_smaa;
+        self.enable_ldr_fxaa = look.fxaa && !look.taa && !self.enable_ldr_smaa && !self.enable_ldr_msaa;
         self.enable_color_grading = look.color_grading;
         self.enable_bloom = look.bloom;
         if look.bloom {

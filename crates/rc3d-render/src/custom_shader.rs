@@ -31,7 +31,7 @@ pub struct CustomShaderPass {
     bgl: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
-    pipelines: HashMap<u64, CachedPipeline>,
+    pipelines: HashMap<(u64, u32), CachedPipeline>,
 }
 
 impl CustomShaderPass {
@@ -79,9 +79,14 @@ impl CustomShaderPass {
         h.finish()
     }
 
-    fn pipeline_for(&mut self, device: &wgpu::Device, user: &str) -> Option<&wgpu::RenderPipeline> {
+    fn pipeline_for(
+        &mut self,
+        device: &wgpu::Device,
+        user: &str,
+        sample_count: u32,
+    ) -> Option<&wgpu::RenderPipeline> {
         let src = Self::compose_source(user);
-        let key = Self::source_hash(&src);
+        let key = (Self::source_hash(&src), sample_count);
         if !self.pipelines.contains_key(&key) {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("CustomShader"),
@@ -119,7 +124,7 @@ impl CustomShaderPass {
                     bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState {
-                    count: 1,
+                    count: sample_count,
                     ..Default::default()
                 },
                 multiview_mask: None,
@@ -139,6 +144,7 @@ impl CustomShaderPass {
         draws: &[&DrawCall],
         time: f32,
         scene_region: crate::viewport::ViewportRect,
+        sample_count: u32,
     ) {
         let mut items: Vec<&DrawCall> = draws
             .iter()
@@ -189,7 +195,7 @@ impl CustomShaderPass {
             let Some(src) = dc.custom_wgsl.as_deref() else {
                 continue;
             };
-            let Some(pipeline) = self.pipeline_for(device, src).cloned() else {
+            let Some(pipeline) = self.pipeline_for(device, src, sample_count).cloned() else {
                 continue;
             };
             pass.set_pipeline(&pipeline);

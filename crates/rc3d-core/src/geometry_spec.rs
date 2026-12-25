@@ -760,14 +760,19 @@ impl GeometrySpecRequest {
     ///
     /// Refinement may refine below the authored `base_deflection`, but never
     /// coarsens beyond it and never goes below `base_deflection * min_scale`
-    /// (with a 1e-4 floor).
+    /// (with a 1e-4 floor). `base_deflection` keeps its authored magnitude
+    /// (it is not capped), so models authored in large units do not coarsen.
     pub fn screen_space_deflection(
         &self,
         anchor: Vec3,
         base_deflection: f64,
         min_scale: f64,
     ) -> f64 {
-        let base = base_deflection.clamp(1e-4, 1.0);
+        let base = if base_deflection.is_finite() && base_deflection > 0.0 {
+            base_deflection.max(1e-4)
+        } else {
+            1e-4
+        };
         let desired = self.world_tolerance_at(anchor);
         let desired = if desired.is_finite() && desired > 0.0 {
             desired

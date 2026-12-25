@@ -8,6 +8,7 @@ pub mod world;
 pub mod settings;
 pub mod background;
 pub mod scene_bridge;
+pub mod scene_presentation;
 pub mod refinement;
 pub mod input_state;
 pub mod event_route;
@@ -27,9 +28,14 @@ pub use gizmo_bind::{
 pub use viewport::{collect_stereo_eyes, ViewportCamera, ViewportCameraSet};
 pub use world::World;
 pub use scene_bridge::DynamicSurface;
+pub use scene_presentation::{
+    apply_scene_presentation, HighContrastPreset, LightPreset, MaterialPreset,
+    SceneCameraPreset, ScenePresentationConfig,
+};
 pub use refinement::{
     apply_refined_spec, camera_from_node, layout_refinement_cameras, scene_light_direction,
-    scene_refinement_camera, GeometryRefinementRuntime, RefinementApplyOutcome, RefinementCamera,
+    scene_refinement_camera, GeometryRefinementRuntime, RefinementApplyOutcome, RefinementBridge,
+    RefinementCamera,
 };
 pub use rc3d_core::geometry_spec::{
     GeometrySpecRequestDocument, GeometrySpecResponseDocument,

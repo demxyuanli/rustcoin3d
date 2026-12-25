@@ -191,6 +191,7 @@ pub(super) fn apply(
                     "omni_shadows" => r.set_omni_shadows(enabled),
                     "ldr_fxaa" => r.set_ldr_fxaa(enabled),
                     "ldr_smaa" => r.set_ldr_smaa(enabled),
+                    "ldr_msaa" => r.set_ldr_msaa(enabled),
                     "screen_space_edges" => r.set_screen_space_edges(enabled),
                     "screen_space_selection_outline" => {
                         r.set_screen_space_selection_outline(enabled)

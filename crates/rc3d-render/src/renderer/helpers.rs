@@ -412,6 +412,83 @@ impl Renderer {
             .sum()
     }
 
+    /// True when the adapter can create 4x MSAA color+depth targets with resolve.
+    pub fn msaa_supported(&self) -> bool {
+        self.msaa_supported && self.gpu.pipelines.forward_msaa.is_some()
+    }
+
+    /// True when the current frame renders its 3D scene into a 4x MSAA target.
+    /// Volume raymarch samples the single-sample depth buffer, so frames with
+    /// volume commands fall back to the single-sample path.
+    pub(crate) fn msaa_active(&self) -> bool {
+        self.msaa_supported()
+            && self.enable_ldr_msaa
+            && !self.hdr_post_processing
+            && !self.overlay_pass
+            && self.frame.effect_commands.volumes.is_empty()
+    }
+
+    /// Sample count used by scene-target pipelines for the current frame.
+    #[inline]
+    pub(crate) fn msaa_samples(&self) -> u32 {
+        if self.msaa_active() { 4 } else { 1 }
+    }
+
+    /// Ensure the 4x MSAA color/depth targets match the active pass target extent.
+    pub(crate) fn ensure_msaa_targets(&mut self) {
+        if !self.msaa_supported() {
+            return;
+        }
+        let w = self.pass_target_size.0.max(1);
+        let h = self.pass_target_size.1.max(1);
+        let fmt = self.config.format;
+        let need_new = self.gpu.msaa_color_tex.as_ref().map_or(true, |t| {
+            let s = t.size();
+            s.width != w || s.height != h || t.format() != fmt || t.sample_count() != 4
+        });
+        if !need_new {
+            return;
+        }
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("MSAA Scene Color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 4,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("MSAA Scene Depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 4,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32FloatStencil8,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.gpu.msaa_color_tex = Some(color_tex);
+        self.gpu.msaa_color_view = Some(color_view);
+        self.gpu.msaa_depth_tex = Some(depth_tex);
+        self.gpu.msaa_depth_view = Some(depth_view);
+    }
+
+    pub(crate) fn drop_msaa_targets(&mut self) {
+        self.gpu.msaa_color_tex = None;
+        self.gpu.msaa_color_view = None;
+        self.gpu.msaa_depth_tex = None;
+        self.gpu.msaa_depth_view = None;
+    }
+
     pub(crate) fn ensure_ldr_shade_target(&mut self) {
         // Match the active render target, including offscreen captures and editor
         // viewport textures that do not equal the swapchain extent.

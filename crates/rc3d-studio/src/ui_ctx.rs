@@ -59,6 +59,7 @@ pub fn build_ui_ctx(
                 omni_shadows: r.enable_omni_shadows,
                 ldr_fxaa: r.enable_ldr_fxaa,
                 ldr_smaa: r.enable_ldr_smaa,
+                ldr_msaa: r.enable_ldr_msaa,
                 screen_space_edges: r.screen_space_edges,
                 screen_space_selection_outline: r.screen_space_selection_outline,
                 gpu_cull: r.gpu_culling_enabled(),

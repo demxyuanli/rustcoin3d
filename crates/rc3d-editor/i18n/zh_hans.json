@@ -170,6 +170,7 @@
   "feat.fog": "体积雾",
   "feat.fxaa": "LDR FXAA",
   "feat.smaa": "LDR SMAA",
+  "feat.msaa": "LDR MSAA 4x",
   "feat.cluster": "簇光照",
   "feat.omni": "点光阴影",
   "feat.gpu_cull": "GPU 视锥剔除",
