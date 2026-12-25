@@ -314,6 +314,18 @@ CPU render pass:
 - Triangle count > threshold → gradual reduction
 - EMA (exponential moving average) with 30-frame cooldown for prevention of rapid toggling
 
+The visible triangle budget (`PERFORMANCE_MODE_TRIANGLE_THRESHOLD`,
+`frame_scheduler.rs` and `execute.rs` `build_frame_stats`) counts each
+draw call by its actual drawn range: `index_draw_count / 3` when the draw
+call carries an index slice, otherwise the attached index buffer or vertex
+count. Multi-part `GeometrySpec` meshes emit several draw calls that share
+one full index buffer and select a range via `index_first` /
+`index_draw_count`, so counting the full buffer per part would multiply
+the total by the part count and falsely trip performance mode. While
+performance mode is active, `film.rs` suppresses the hidden-line,
+wireframe and edge overlay passes and `pass_orchestration.rs` downgrades
+edge-bearing display modes to `Shaded`.
+
 ## 11. Display Modes
 
 | Mode | Description | Implementation |

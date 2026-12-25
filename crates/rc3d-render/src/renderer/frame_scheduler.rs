@@ -371,6 +371,8 @@ impl super::Renderer {
             .map(|dc| {
                 if let Some(md) = dc.meshlet_data.as_ref() {
                     md.total_triangles as u64
+                } else if dc.index_draw_count > 0 {
+                    (dc.index_draw_count / 3) as u64
                 } else if let Some(indices) = dc.indices.as_ref() {
                     (indices.len() / 3) as u64
                 } else {
