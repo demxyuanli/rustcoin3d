@@ -34,8 +34,8 @@ pub use step::{
     convert_shape_to_geometry_spec, convert_shape_to_geometry_spec_with_styles,
     convert_shape_with_deflection, convert_shape_with_deflection_and_styles, parse_step_file,
     parse_step_file_with_options, parse_step_model, resolve_step_deflection, step_shape_spec_id,
-    BRepModel, ConvertedShape, EdgeStats, ModelShape, ShapeConversionStats, StepDeflection,
-    StepError, StepImportOptions, TopoShape,
+    BRepModel, ConvertedShape, EdgeStats, ModelShape, ShapeConversionStats,
+    DEFAULT_STEP_ANGULAR_DEFLECTION_DEG, StepDeflection, StepError, StepImportOptions, TopoShape,
 };
 pub use step_style::{snapshot_model_styles, ShapeStyleSnapshot};
 pub use step_refine::{

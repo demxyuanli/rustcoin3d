@@ -14,13 +14,14 @@ pub(crate) enum StepRefineMode {
 
 pub(crate) fn print_import_viewer_help() {
     println!("Import viewer example");
-    println!("Usage: cargo run -p rc3d-examples --example import_viewer -- <file.stl|file.obj|file.gltf|file.glb|file.fbx|file.step|file.stp> [--step-deflection=<value>] [--step-refine=off|sync|async] [--step-min-scale=<scale>] [--high-contrast=on|off] [--no-panel] [--adaptive-quality=off|on|auto-idle-lock] [--aa=fxaa|smaa|msaa|off]");
+    println!("Usage: cargo run -p rc3d-examples --example import_viewer -- <file.stl|file.obj|file.gltf|file.glb|file.fbx|file.step|file.stp> [--step-deflection=<value>] [--step-angle=<deg>] [--step-refine=off|sync|async] [--step-min-scale=<scale>] [--high-contrast=on|off] [--no-panel] [--adaptive-quality=off|on|auto-idle-lock] [--aa=fxaa|smaa|msaa|off]");
     println!("Controls:");
     println!("  Mouse drag: orbit camera");
     println!("  Embedded panel HUD: clickable checkbox/slider + F5-F10 and [ / ]");
     println!("  Escape: clear selection | Close window to quit");
     println!("Feature switches:");
     println!("  --step-deflection=<value>  STEP tessellation deflection (default: bbox-derived)");
+    println!("  --step-angle=<deg>  STEP angular deflection in degrees within (0, 180) (default: 20)");
     println!("  --step-refine=off|sync|async  STEP screen-space B-Rep refinement (default: off)");
     println!("  --step-min-scale=<scale>  Minimum refinement deflection fraction (default: 0.1)");
     println!("  --high-contrast=on|off");
@@ -39,6 +40,20 @@ pub(crate) fn parse_step_deflection(args: &[String]) -> Option<f64> {
                 }
             }
             eprintln!("Ignoring invalid --step-deflection value: {value}");
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_step_angular_deflection(args: &[String]) -> Option<f64> {
+    for arg in args.iter().skip(1) {
+        if let Some(value) = arg.strip_prefix("--step-angle=") {
+            if let Ok(parsed) = value.parse::<f64>() {
+                if parsed.is_finite() && parsed > 0.0 && parsed < 180.0 {
+                    return Some(parsed);
+                }
+            }
+            eprintln!("Ignoring invalid --step-angle value: {value}");
         }
     }
     None

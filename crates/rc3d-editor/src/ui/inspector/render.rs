@@ -411,6 +411,9 @@ fn draw_grid_settings(
             changed |= ui
                 .add(egui::Slider::new(&mut gs.rect_rotation_deg, -180.0..=180.0).text(t(loc, "grid.rotation")))
                 .changed();
+            changed |= ui
+                .checkbox(&mut gs.fill_viewport, t(loc, "grid.fill_viewport"))
+                .changed();
         }
         GridKind::Circular => {
             changed |= ui

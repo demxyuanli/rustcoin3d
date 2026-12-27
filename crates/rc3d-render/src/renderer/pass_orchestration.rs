@@ -46,7 +46,10 @@ impl super::Renderer {
             .map(|dc| dc.camera_pos)
             .unwrap_or(Vec3::ZERO);
 
-        let (mut solid_order, mut edge_order, mut selected_order) = if self.frame.bvh_fully_static && self.frame.static_frame_count >= 2 {
+        let use_cached_orders = !self.overlay_pass
+            && self.frame.bvh_fully_static
+            && self.frame.static_frame_count >= 2;
+        let (mut solid_order, mut edge_order, mut selected_order) = if use_cached_orders {
             (std::mem::take(&mut self.frame.solid_order_buf),
              std::mem::take(&mut self.frame.edge_order_buf),
              std::mem::take(&mut self.frame.selected_order_buf))

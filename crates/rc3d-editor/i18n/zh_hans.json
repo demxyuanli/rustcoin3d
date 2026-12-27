@@ -63,6 +63,7 @@
   "grid.size": "范围",
   "grid.origin": "原点",
   "grid.rotation": "旋转",
+  "grid.fill_viewport": "铺满视口",
   "grid.radius": "半径",
   "grid.radius_step": "半径步距",
   "grid.divisions": "分段数",

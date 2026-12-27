@@ -82,6 +82,14 @@ pub struct Renderer {
     pub show_origin_trihedron: bool,
     /// World-space length of each origin trihedron axis.
     pub origin_trihedron_size: f32,
+    /// Scale the origin trihedron up with the loaded scene bounds.
+    pub origin_trihedron_auto_fit: bool,
+    /// Render-space axis directions for X (red), Y (green) and Z (blue).
+    pub origin_trihedron_axes: [[f32; 3]; 3],
+    /// Datum reference plane overlays (XY / XZ / YZ).
+    pub reference_planes: crate::reference_planes::ReferencePlanesSettings,
+    /// Scene bounds used to auto-fit reference overlays (grid/datum planes).
+    pub reference_scene_bounds: Option<rc3d_core::aabb::Aabb>,
     /// Draw marker crosses at mesh vertex nodes (`MeshVS_DA_DisplayNodes`).
     pub show_mesh_nodes: bool,
     /// Force OCCT `Graphic3d_NOM_PLASTER`-style matte shading in PBR/Phong

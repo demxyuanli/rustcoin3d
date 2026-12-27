@@ -75,22 +75,47 @@ impl EngineTrait for ModelAnimationEngine {
         };
         drop(s);
 
-        if let Some(entry) = graph.get_mut(self.target_transform) {
-            if let NodeData::Transform(tr) = &mut entry.data {
-                tr.translation = Vec3::new(tx, ty, 0.0);
-                tr.rotation = Mat4::from_rotation_y(yaw);
-                tr.scale = scale;
+        // Only touch transform nodes when the values actually change so an
+        // idle scene keeps the static-frame fast path in the renderer.
+        let translation = Vec3::new(tx, ty, 0.0);
+        let rotation = Mat4::from_rotation_y(yaw);
+        let target_changed = matches!(
+            graph.get(self.target_transform).map(|entry| &entry.data),
+            Some(NodeData::Transform(tr))
+                if tr.translation != translation
+                    || tr.rotation != rotation
+                    || tr.scale != scale
+        );
+        if target_changed {
+            if let Some(entry) = graph.get_mut(self.target_transform) {
+                if let NodeData::Transform(tr) = &mut entry.data {
+                    tr.translation = translation;
+                    tr.rotation = rotation;
+                    tr.scale = scale;
+                }
             }
         }
-        if let Some(entry) = graph.get_mut(self.debug_overlay_root) {
-            if let NodeData::Transform(tr) = &mut entry.data {
-                tr.scale = debug_scale;
+        let debug_changed = matches!(
+            graph.get(self.debug_overlay_root).map(|entry| &entry.data),
+            Some(NodeData::Transform(tr)) if tr.scale != debug_scale
+        );
+        if debug_changed {
+            if let Some(entry) = graph.get_mut(self.debug_overlay_root) {
+                if let NodeData::Transform(tr) = &mut entry.data {
+                    tr.scale = debug_scale;
+                }
             }
         }
         if let Some(brep_root) = self.brep_edges_root {
-            if let Some(entry) = graph.get_mut(brep_root) {
-                if let NodeData::Transform(tr) = &mut entry.data {
-                    tr.scale = brep_edge_scale;
+            let brep_changed = matches!(
+                graph.get(brep_root).map(|entry| &entry.data),
+                Some(NodeData::Transform(tr)) if tr.scale != brep_edge_scale
+            );
+            if brep_changed {
+                if let Some(entry) = graph.get_mut(brep_root) {
+                    if let NodeData::Transform(tr) = &mut entry.data {
+                        tr.scale = brep_edge_scale;
+                    }
                 }
             }
         }

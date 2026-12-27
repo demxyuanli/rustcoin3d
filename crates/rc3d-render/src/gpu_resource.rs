@@ -85,13 +85,13 @@ impl GpuResourceManager {
             let a = seg[0];
             let b = seg[1];
             // Triangle 1: (A,side=-1), (B,side=-1), (A,side=+1)
-            verts.push(LineVertexExpanded { position: a, partner: b, side: -1.0 });
-            verts.push(LineVertexExpanded { position: b, partner: a, side: -1.0 });
-            verts.push(LineVertexExpanded { position: a, partner: b, side:  1.0 });
+            verts.push(LineVertexExpanded { position: a, partner: b, side: -1.0, end: 0.0 });
+            verts.push(LineVertexExpanded { position: b, partner: a, side: -1.0, end: 1.0 });
+            verts.push(LineVertexExpanded { position: a, partner: b, side:  1.0, end: 0.0 });
             // Triangle 2: (B,side=-1), (B,side=+1), (A,side=+1)
-            verts.push(LineVertexExpanded { position: b, partner: a, side: -1.0 });
-            verts.push(LineVertexExpanded { position: b, partner: a, side:  1.0 });
-            verts.push(LineVertexExpanded { position: a, partner: b, side:  1.0 });
+            verts.push(LineVertexExpanded { position: b, partner: a, side: -1.0, end: 1.0 });
+            verts.push(LineVertexExpanded { position: b, partner: a, side:  1.0, end: 1.0 });
+            verts.push(LineVertexExpanded { position: a, partner: b, side:  1.0, end: 0.0 });
         }
         verts
     }

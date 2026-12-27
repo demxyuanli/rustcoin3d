@@ -298,8 +298,8 @@ STL / OBJ / glTF / FBX 导入器在导入时构建并附加 spec；OBJ 保留 `v
 
 | API | 说明 |
 |---|---|
-| `StepDeflection::{Prs3dHeuristic, Absolute, BBoxRelative}` / `resolve_step_deflection(mode, &TopoShape)` | 偏差模式与单形状求值；`Prs3dHeuristic` 对应 OCCT `Prs3d::GetDeflection` |
-| `StepImportOptions` | `deflection`、`refinement_mode`、`edge_dedup_tolerance`、`preserve_styles`、`double_sided`、`fallback_style_color` / `fallback_metallic` / `fallback_roughness`；`validate()` 校验范围，支持 serde |
+| `StepDeflection::{Prs3dHeuristic, Absolute, BBoxRelative}` / `resolve_step_deflection(mode, &TopoShape)` | 偏差模式与单形状求值；`Prs3dHeuristic` 对应 OCCT `Prs3d::GetDeflection`；角偏差由 `StepImportOptions::angular_deflection_deg`（默认 20°，OCCT `DeviationAngle` / Mayo Normal）控制，边折线按 `CurveTessellator` 取该角度的一半 |
+| `StepImportOptions` | `deflection`、`angular_deflection_deg`（角度偏差，度，范围 `(0, 180)`，默认 `DEFAULT_STEP_ANGULAR_DEFLECTION_DEG = 20.0`）、`refinement_mode`、`edge_dedup_tolerance`、`preserve_styles`、`double_sided`、`fallback_style_color` / `fallback_metallic` / `fallback_roughness`；`validate()` 校验范围，支持 serde |
 | `parse_step_model(path) -> Result<BRepModel, StepError>` | 解析并保留 `BRepModel` / `TopoShape` / XCAF 样式 |
 | `convert_shape_to_geometry_spec` / `convert_shape_with_deflection` | 裸 `TopoShape` 转换（无 XCAF 样式，使用回退样式） |
 | `convert_shape_to_geometry_spec_with_styles` / `convert_shape_with_deflection_and_styles` | 裸 `TopoShape` + 可移植 `ShapeStyleSnapshot` 转换：按 `faces_of(shape)` 顺序为每张面映射 `material_slot` 并复用调色板；回退槽材料与 `double_sided` 仍按当前 `StepImportOptions` 求值 |

@@ -23,6 +23,10 @@ pub struct WorldLabelCommand {
     pub height_world: f32,
     /// Target full label height on screen (pixels), from `AnnotationStyle::font_size`.
     pub screen_height_px: f32,
+    /// When true, the label is painted on the model-local XY plane at
+    /// `height_world` units: it foreshortens with the surface, keeps its quad
+    /// inside the face, and never switches to a readable billboard.
+    pub surface_locked: bool,
     pub color: [f32; 4],
     /// Empty uses [`FontStyle`] generic family (Coin3D `SoFont::name`).
     pub font_name: String,
@@ -461,16 +465,18 @@ pub fn draw_world_labels(
     screen_w: f32,
     screen_h: f32,
     depth_reversed_z: bool,
+    write_depth: bool,
     camera_world: Vec3,
     font: &mut crate::world_label_font::WorldLabelFont,
 ) {
     if labels.is_empty() {
         return;
     }
-    let pipeline = if depth_reversed_z {
-        &pipelines.world_label_reverse
-    } else {
-        &pipelines.world_label_forward
+    let pipeline = match (depth_reversed_z, write_depth) {
+        (true, true) => &pipelines.world_label_depth_reverse,
+        (true, false) => &pipelines.world_label_reverse,
+        (false, true) => &pipelines.world_label_depth_forward,
+        (false, false) => &pipelines.world_label_forward,
     };
     pass.set_pipeline(pipeline);
 
@@ -490,26 +496,34 @@ pub fn draw_world_labels(
 
         let aspect = raster.width as f32 / raster.height as f32;
         let at_v = Vec3::from(cmd.at);
-        let (tangent, bitangent) = readable_label_basis_local(
-            at_v,
-            camera_world,
-            cmd.model_matrix,
-            cmd.tangent,
-            cmd.bitangent,
-        );
-        let (half_w, half_h, tangent, bitangent) = resolve_screen_stable_quad_extents(
-            cmd.at,
-            tangent,
-            bitangent,
-            cmd.height_world,
-            cmd.screen_height_px,
-            aspect,
-            cmd.model_matrix,
-            scene_vp,
-            screen_w,
-            screen_h,
-            depth_reversed_z,
-        );
+        let (half_w, half_h, tangent, bitangent) = if cmd.surface_locked {
+            let tangent = normalize3(cmd.tangent, [1.0, 0.0, 0.0]);
+            let bitangent = normalize3(cmd.bitangent, [0.0, 1.0, 0.0]);
+            let half_h = cmd.height_world.max(1.0e-5) * 0.5;
+            let half_w = half_h * aspect.max(1.0e-3);
+            (half_w, half_h, tangent, bitangent)
+        } else {
+            let (tangent, bitangent) = readable_label_basis_local(
+                at_v,
+                camera_world,
+                cmd.model_matrix,
+                cmd.tangent,
+                cmd.bitangent,
+            );
+            resolve_screen_stable_quad_extents(
+                cmd.at,
+                tangent,
+                bitangent,
+                cmd.height_world,
+                cmd.screen_height_px,
+                aspect,
+                cmd.model_matrix,
+                scene_vp,
+                screen_w,
+                screen_h,
+                depth_reversed_z,
+            )
+        };
         let verts = build_quad_vertices(cmd.at, tangent, bitangent, half_w, half_h);
         let mvp = scene_vp * cmd.model_matrix;
 

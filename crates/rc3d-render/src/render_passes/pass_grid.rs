@@ -88,7 +88,12 @@ pub fn pass_grid(
     vp: Mat4,
     depth_reversed_z: bool,
 ) {
-    let settings = renderer.grid_settings.clone();
+    let settings = crate::grid::effective_grid_settings_for_view(
+        &renderer.grid_settings,
+        renderer.reference_scene_bounds.as_ref(),
+        vp,
+        depth_reversed_z,
+    );
     let geom = crate::grid::build_grid_lines(&settings);
     let mvp = vp.to_cols_array_2d();
 
@@ -107,6 +112,48 @@ pub fn pass_grid(
     push_flat_draw(renderer, &mut pass, mvp, geom.axis_v_color, &geom.axis_v);
 }
 
+/// Draw translucent datum reference planes (XY / XZ / YZ) with borders.
+pub fn pass_reference_planes(
+    renderer: &mut crate::renderer::Renderer,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
+    vp: Mat4,
+    depth_reversed_z: bool,
+) {
+    let settings = crate::reference_planes::effective_reference_planes(
+        &renderer.reference_planes,
+        renderer.reference_scene_bounds.as_ref(),
+    );
+    let meshes = crate::reference_planes::build_reference_planes(&settings);
+    if meshes.is_empty() {
+        return;
+    }
+    let mvp = vp.to_cols_array_2d();
+    let mut pass = begin_overlay_pass(encoder, "Reference Planes", view, depth_view);
+    renderer.apply_scene_viewport(&mut pass);
+
+    let fill_pl = if depth_reversed_z {
+        &renderer.gpu.pipelines.reference_fill_reverse
+    } else {
+        &renderer.gpu.pipelines.reference_fill_forward
+    };
+    pass.set_pipeline(fill_pl);
+    for mesh in &meshes {
+        push_flat_draw(renderer, &mut pass, mvp, mesh.fill_color, &mesh.fill);
+    }
+
+    let line_pl = if depth_reversed_z {
+        &renderer.gpu.pipelines.grid_lines_reverse
+    } else {
+        &renderer.gpu.pipelines.grid_lines_forward
+    };
+    pass.set_pipeline(line_pl);
+    for mesh in &meshes {
+        push_flat_draw(renderer, &mut pass, mvp, mesh.border_color, &mesh.border);
+    }
+}
+
 /// Draw the corner origin trihedron (X red / Y green / Z blue).
 pub fn pass_origin_trihedron(
     renderer: &mut crate::renderer::Renderer,
@@ -116,7 +163,12 @@ pub fn pass_origin_trihedron(
     vp: Mat4,
     depth_reversed_z: bool,
 ) {
-    let axes = crate::grid::origin_trihedron_lines(renderer.origin_trihedron_size);
+    let size = crate::grid::effective_origin_trihedron_size(
+        renderer.origin_trihedron_size,
+        renderer.origin_trihedron_auto_fit,
+        renderer.reference_scene_bounds.as_ref(),
+    );
+    let axes = crate::grid::origin_trihedron_lines_with(size, &renderer.origin_trihedron_axes);
     let mvp = vp.to_cols_array_2d();
 
     let mut pass = begin_overlay_pass(encoder, "Origin Trihedron", view, depth_view);

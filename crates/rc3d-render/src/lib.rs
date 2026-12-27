@@ -18,6 +18,7 @@ pub mod flat_draw_cache;
 pub mod frustum;
 pub mod global_tables;
 pub mod grid;
+pub mod reference_planes;
 pub mod gpu_culling;
 pub mod gpu_particles;
 pub mod gpu_resource;
@@ -82,6 +83,7 @@ pub use ssr_pass::SsrPass;
 pub use taa::{TaaJitter, TaaPass};
 pub use frustum::Frustum;
 pub use grid::{GridDrawMode, GridKind, GridPlane, GridSettings};
+pub use reference_planes::{ReferencePlane, ReferencePlaneMesh, ReferencePlanesSettings};
 pub use gpu_resource::{EdgeLineKind, GpuResourceManager, GpuUniformPool, MeshId};
 pub use cluster_lighting::{ClusterLightCuller, ClusterLightResources, GpuPointLight, GpuSpotLight};
 pub use compositor::{

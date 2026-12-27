@@ -157,7 +157,8 @@ fn screenshot_default_path(title: &str) -> String {
 }
 
 /// `--screenshot` writes an offscreen PNG; `--screenshot-path` overrides the
-/// file; `--screenshot-exit` quits after the write.
+/// file; `--screenshot-width`/`--screenshot-height` override the capture size
+/// (default 800x600); `--screenshot-exit` quits after the write.
 fn maybe_screenshot(engine: &mut Engine, title: &str) {
     if !std::env::args().any(|a| a == "--screenshot") {
         return;
@@ -167,11 +168,102 @@ fn maybe_screenshot(engine: &mut Engine, title: &str) {
     let Some(renderer) = engine.renderer.as_mut() else {
         return;
     };
-    let (w, h, pixels) = renderer.render_to_image(&dcs, &engine.world.graph, 800, 600);
+    let width = arg_value("--screenshot-width")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(800)
+        .max(1);
+    let height = arg_value("--screenshot-height")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(600)
+        .max(1);
+    let (w, h, pixels) =
+        renderer.render_to_image(&dcs, &engine.world.graph, width, height);
     let path = arg_value("--screenshot-path").unwrap_or_else(|| screenshot_default_path(title));
     if let Err(err) = image::save_buffer(&path, &pixels, w, h, image::ExtendedColorType::Rgba8) {
         eprintln!("screenshot failed: {err}");
         return;
+    }
+    if std::env::var_os("RC3D_DC_DBG").is_some() {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut content = std::collections::hash_map::DefaultHasher::new();
+        let mut seen_v: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut seen_e: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for dc in &dcs {
+            dc.base_color.x.to_bits().hash(&mut h);
+            dc.base_color.y.to_bits().hash(&mut h);
+            dc.base_color.z.to_bits().hash(&mut h);
+            dc.opacity.to_bits().hash(&mut h);
+            dc.metallic.to_bits().hash(&mut h);
+            dc.roughness.to_bits().hash(&mut h);
+            dc.index_first.hash(&mut h);
+            dc.index_draw_count.hash(&mut h);
+            dc.vertices.len().hash(&mut h);
+            dc.indices.as_ref().map(|i| i.len()).hash(&mut h);
+            dc.edge_positions.len().hash(&mut h);
+            for f in dc.mvp.to_cols_array() {
+                f.to_bits().hash(&mut h);
+            }
+            for f in dc.model_matrix.to_cols_array() {
+                f.to_bits().hash(&mut h);
+            }
+            dc.camera_pos.x.to_bits().hash(&mut h);
+            dc.camera_pos.y.to_bits().hash(&mut h);
+            dc.camera_pos.z.to_bits().hash(&mut h);
+            dc.display_mode.hash(&mut h);
+            dc.fill_style.hash(&mut h);
+            dc.edge_style.hash(&mut h);
+            dc.diffuse_color.x.to_bits().hash(&mut h);
+            dc.diffuse_color.y.to_bits().hash(&mut h);
+            dc.diffuse_color.z.to_bits().hash(&mut h);
+            dc.ambient_color.x.to_bits().hash(&mut h);
+            dc.ambient_color.y.to_bits().hash(&mut h);
+            dc.ambient_color.z.to_bits().hash(&mut h);
+            dc.specular_color.x.to_bits().hash(&mut h);
+            dc.specular_color.y.to_bits().hash(&mut h);
+            dc.specular_color.z.to_bits().hash(&mut h);
+            dc.shininess.to_bits().hash(&mut h);
+            dc.double_sided.hash(&mut h);
+            let vp = std::sync::Arc::as_ptr(&dc.vertices) as usize;
+            if seen_v.insert(vp) {
+                for v in dc.vertices.iter() {
+                    for f in v.position {
+                        f.to_bits().hash(&mut content);
+                    }
+                    for f in v.normal {
+                        f.to_bits().hash(&mut content);
+                    }
+                }
+            }
+            let ep = std::sync::Arc::as_ptr(&dc.edge_positions) as usize;
+            if seen_e.insert(ep) {
+                for e in dc.edge_positions.iter() {
+                    for f in *e {
+                        f.to_bits().hash(&mut content);
+                    }
+                }
+            }
+        }
+        let mut key_counts: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        for dc in &dcs {
+            let p = std::sync::Arc::as_ptr(&dc.vertices) as u64;
+            let i = dc.indices.as_ref().map_or(0u64, |a| std::sync::Arc::as_ptr(a) as u64);
+            *key_counts.entry(p ^ i).or_insert(0) += 1;
+        }
+        let mut dup_keys: Vec<(u64, usize)> =
+            key_counts.iter().filter(|(_, &c)| c > 1).map(|(&k, &c)| (k, c)).collect();
+        dup_keys.sort_unstable();
+        eprintln!(
+            "[DCDBG] count={} digest={:x} content={:x} uniq_v={} uniq_e={} uniq_keys={} dup_keys={:?}",
+            dcs.len(),
+            h.finish(),
+            content.finish(),
+            seen_v.len(),
+            seen_e.len(),
+            key_counts.len(),
+            dup_keys
+        );
     }
     let n_sel = dcs.iter().filter(|dc| dc.selected).count();
     let n_blend = dcs

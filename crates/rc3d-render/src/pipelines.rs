@@ -75,11 +75,18 @@ pub struct PipelineSet {
     pub grid_lines_forward: wgpu::RenderPipeline,
     /// Line list with depth-test (reverse-Z: Greater).
     pub grid_lines_reverse: wgpu::RenderPipeline,
+    /// Triangle fill with depth-test for translucent reference planes (forward-Z: Less).
+    pub reference_fill_forward: wgpu::RenderPipeline,
+    /// Triangle fill with depth-test for translucent reference planes (reverse-Z: Greater).
+    pub reference_fill_reverse: wgpu::RenderPipeline,
     /// World-space annotation label quads (uniform + label texture).
     pub world_label_bgl: wgpu::BindGroupLayout,
     pub world_label_sampler: wgpu::Sampler,
     pub world_label_forward: wgpu::RenderPipeline,
     pub world_label_reverse: wgpu::RenderPipeline,
+    /// Overlay-world label quads that write depth so transparent tile compositing keeps them.
+    pub world_label_depth_forward: wgpu::RenderPipeline,
+    pub world_label_depth_reverse: wgpu::RenderPipeline,
 }
 
 impl PipelineSet {
@@ -692,6 +699,56 @@ impl PipelineSet {
         let grid_lines_forward = make_grid_pipeline("Grid lines (forward-Z)", wgpu::CompareFunction::Less);
         let grid_lines_reverse = make_grid_pipeline("Grid lines (reverse-Z)", wgpu::CompareFunction::Greater);
 
+        let make_reference_fill_pipeline = |label: &str, cmp: wgpu::CompareFunction| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&flat_pll),
+                vertex: wgpu::VertexState {
+                    module: &flat_shader,
+                    entry_point: Some("vs_line"),
+                    buffers: &[Some(LineVertex::desc())],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &flat_shader,
+                    entry_point: Some("fs_line_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(cmp),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: viewport_border_ms,
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let reference_fill_forward = make_reference_fill_pipeline(
+            "Reference planes fill (forward-Z)",
+            wgpu::CompareFunction::Less,
+        );
+        let reference_fill_reverse = make_reference_fill_pipeline(
+            "Reference planes fill (reverse-Z)",
+            wgpu::CompareFunction::Greater,
+        );
+
         let world_label_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("World Label BGL"),
             entries: &[
@@ -738,7 +795,8 @@ impl PipelineSet {
             bind_group_layouts: &[Some(&world_label_bgl)],
             immediate_size: 0,
         });
-        let make_world_label_pipeline = |label: &str, cmp: wgpu::CompareFunction| {
+        let make_world_label_pipeline =
+            |label: &str, cmp: wgpu::CompareFunction, write_depth: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&world_label_pll),
@@ -769,7 +827,7 @@ impl PipelineSet {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: depth_format,
-                    depth_write_enabled: Some(false),
+                    depth_write_enabled: Some(write_depth),
                     depth_compare: Some(cmp),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
@@ -779,10 +837,26 @@ impl PipelineSet {
                 cache: None,
             })
         };
-        let world_label_forward =
-            make_world_label_pipeline("World label (forward-Z)", wgpu::CompareFunction::Less);
-        let world_label_reverse =
-            make_world_label_pipeline("World label (reverse-Z)", wgpu::CompareFunction::Greater);
+        let world_label_forward = make_world_label_pipeline(
+            "World label (forward-Z)",
+            wgpu::CompareFunction::Less,
+            false,
+        );
+        let world_label_reverse = make_world_label_pipeline(
+            "World label (reverse-Z)",
+            wgpu::CompareFunction::Greater,
+            false,
+        );
+        let world_label_depth_forward = make_world_label_pipeline(
+            "World label depth (forward-Z)",
+            wgpu::CompareFunction::Less,
+            true,
+        );
+        let world_label_depth_reverse = make_world_label_pipeline(
+            "World label depth (reverse-Z)",
+            wgpu::CompareFunction::Greater,
+            true,
+        );
 
         Self {
             phong_bgl,
@@ -804,10 +878,14 @@ impl PipelineSet {
             markup_lines_reverse,
             grid_lines_forward,
             grid_lines_reverse,
+            reference_fill_forward,
+            reference_fill_reverse,
             world_label_bgl,
             world_label_sampler,
             world_label_forward,
             world_label_reverse,
+            world_label_depth_forward,
+            world_label_depth_reverse,
         }
     }
 }

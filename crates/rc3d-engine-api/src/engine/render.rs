@@ -1,6 +1,5 @@
 use rc3d_actions::Action;
 use rc3d_actions::SectionPlaneAction;
-use rc3d_core::math::{Mat4, Vec3};
 use rc3d_core::NodeId;
 use rc3d_render::render_action::DrawCall;
 use rc3d_render::viewport::LayoutMode;
@@ -75,6 +74,39 @@ impl Engine {
         // Viewport-camera path: update cameras bound to specific viewports
         let layout = renderer.viewport_layout();
         self.viewport_cameras.update_all(&mut self.world.graph, layout);
+
+        // CAD camera headlight: keep camera-relative directional lights on the
+        // current view travel direction before traversal collects lights.
+        if !self.camera_relative_lights.is_empty() {
+            let eye = self.controller.eye_position();
+            let forward = (self.controller.target - eye).normalize_or_zero();
+            if forward.length_squared() > 0.5 {
+                let nodes = self.camera_relative_lights.clone();
+                let mut any_changed = false;
+                for node in nodes {
+                    let mut changed = false;
+                    if let Some(entry) = self.world.graph.get_mut(node) {
+                        if let rc3d_scene::NodeData::DirectionalLight(light) = &mut entry.data {
+                            if light.direction != forward {
+                                light.direction = forward;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        rc3d_render::dirty_flags::mark_node_dirty(
+                            &mut self.world.graph,
+                            node,
+                            rc3d_scene::node_entry::dirty_flags::TRANSFORM,
+                        );
+                        any_changed = true;
+                    }
+                }
+                if any_changed {
+                    self.traversal_cache_valid = false;
+                }
+            }
+        }
 
         let graph_state_rev = self.world.graph.state_revision();
         let graph_ptr = &self.world.graph as *const rc3d_scene::SceneGraph as usize;
@@ -180,16 +212,67 @@ impl Engine {
                 section_action.apply(&self.world.graph, root);
             }
             renderer.set_clip_planes(section_action.planes, section_action.cap_tints);
+
+            // 9c. Scene bounds drive scene-fitted reference overlays (grid/datum planes).
+            let reference_bounds =
+                rc3d_scene::GetBoundingBoxAction::compute_scene_aabb(&self.world.graph);
+            renderer.set_reference_scene_bounds(reference_bounds);
         }
 
-        // 10. Fallback: if traversal found no camera, apply a default projection.
-        // Without this, the collector stays at IDENTITY and nothing renders.
-        if self.world.collector.projection_matrix == Mat4::IDENTITY {
-            self.world.collector.projection_matrix =
-                Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, aspect, 0.1, 1000.0);
-            self.world.collector.view_matrix =
-                Mat4::look_at_rh(Vec3::new(0.0, 2.0, 8.0), Vec3::ZERO, Vec3::Y);
-            self.world.collector.camera_pos = Vec3::new(0.0, 2.0, 8.0);
+        // 10. Fallback: when the scene graph contains no camera node (e.g. an
+        // empty viewport), derive view/projection from the active
+        // CameraController every frame so orbit, pan and zoom still drive
+        // world-space overlays such as the grid and datum planes. This must
+        // not rely on the collector matrices from the previous frame, because
+        // the static-frame fast path keeps them when traversal is skipped.
+        let camera_cache_key = (graph_ptr, self.world.graph.state_revision());
+        let has_camera_node = match self.camera_node_cache {
+            Some((ptr, rev, value)) if ptr == camera_cache_key.0 && rev == camera_cache_key.1 => {
+                value
+            }
+            _ => {
+                let mut has_camera = false;
+                let mut stack: Vec<NodeId> = self.world.graph.roots().to_vec();
+                while let Some(cur) = stack.pop() {
+                    let Some(entry) = self.world.graph.get(cur) else {
+                        continue;
+                    };
+                    if matches!(
+                        entry.data,
+                        rc3d_scene::NodeData::PerspectiveCamera(_)
+                            | rc3d_scene::NodeData::OrthographicCamera(_)
+                    ) {
+                        has_camera = true;
+                        break;
+                    }
+                    stack.extend(entry.children.iter().copied());
+                }
+                self.camera_node_cache =
+                    Some((camera_cache_key.0, camera_cache_key.1, has_camera));
+                has_camera
+            }
+        };
+        if !has_camera_node {
+            let controller = self
+                .viewport_cameras
+                .active()
+                .map(|vc| &vc.controller)
+                .unwrap_or(&self.controller);
+            let eye = controller.eye_position();
+            let near = (controller.distance * 0.001).max(0.01);
+            let far = (controller.distance * 20.0).max(100.0);
+            let mut camera = rc3d_scene::node_data::PerspectiveCameraNode::look_at(
+                eye,
+                controller.target,
+                controller.up,
+                std::f32::consts::FRAC_PI_4,
+                aspect,
+            );
+            camera.near = near;
+            camera.far = far;
+            self.world.collector.view_matrix = camera.view_matrix();
+            self.world.collector.projection_matrix = camera.projection_matrix();
+            self.world.collector.camera_pos = eye;
         }
 
         if !static_skip {

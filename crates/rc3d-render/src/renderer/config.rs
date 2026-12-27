@@ -373,6 +373,27 @@ impl Renderer {
         self.origin_trihedron_size = size.max(1e-3);
     }
 
+    pub fn set_origin_trihedron_auto_fit(&mut self, enabled: bool) {
+        self.origin_trihedron_auto_fit = enabled;
+    }
+
+    pub fn set_origin_trihedron_axes(&mut self, axes: [[f32; 3]; 3]) {
+        self.origin_trihedron_axes = axes;
+    }
+
+    pub fn set_reference_planes(&mut self, settings: crate::reference_planes::ReferencePlanesSettings) {
+        self.reference_planes = settings;
+    }
+
+    /// Scene bounds (render space) used to auto-fit reference overlays.
+    pub fn set_reference_scene_bounds(&mut self, bounds: Option<rc3d_core::aabb::Aabb>) {
+        self.reference_scene_bounds = bounds;
+    }
+
+    pub fn reference_planes(&self) -> &crate::reference_planes::ReferencePlanesSettings {
+        &self.reference_planes
+    }
+
     pub fn set_show_mesh_nodes(&mut self, enabled: bool) {
         self.show_mesh_nodes = enabled;
         if !enabled {
@@ -382,6 +403,12 @@ impl Renderer {
 
     pub fn set_cad_plaster_shading(&mut self, enabled: bool) {
         self.cad_plaster_shading = enabled;
+    }
+
+    /// Enable or disable the CSM shadow pass. OCCT CAD viewers shade with a
+    /// camera headlight and no shadow maps; turn this off to match that look.
+    pub fn set_shadows_enabled(&mut self, enabled: bool) {
+        self.tier_wants_shadow = enabled;
     }
 
     pub fn set_hud_enabled(&mut self, enabled: bool) {

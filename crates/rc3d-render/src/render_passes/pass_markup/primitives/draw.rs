@@ -129,6 +129,7 @@ pub(super) fn push_world_label(
         bitangent,
         height_world,
         screen_height_px: style.font_size,
+        surface_locked: false,
         color,
         font_name: String::new(),
         font_style: rc3d_scene::node_data::FontStyle::Sans,

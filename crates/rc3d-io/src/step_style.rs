@@ -131,6 +131,10 @@ pub(crate) fn material_from_style(style: &XcafPrsStyle, options: &StepImportOpti
     let r = r.clamp(0.0, 1.0);
     let g = g.clamp(0.0, 1.0);
     let b = b.clamp(0.0, 1.0);
+    // `XcafPrsStyle::color` already returns the linear color OCCT uses for
+    // lighting; the PBR shader multiplies it by the light term and encodes
+    // the result to sRGB on output.
+    let linear = Vec3::new(r, g, b);
     let mut opacity = a.clamp(0.0, 1.0);
     let mut metallic = options.fallback_metallic.clamp(0.0, 1.0);
     let mut roughness = options.fallback_roughness.clamp(0.04, 1.0);
@@ -150,11 +154,14 @@ pub(crate) fn material_from_style(style: &XcafPrsStyle, options: &StepImportOpti
     }
 
     MaterialNode {
-        diffuse_color: Vec3::new(r, g, b),
-        ambient_color: Vec3::new(r * 0.15, g * 0.15, b * 0.15),
+        diffuse_color: linear,
+        // OCCT Phong ambient term is material ambient coefficient (0.13 for
+        // Graphic3d_NOM_PLASTER) times the shape color, so the shader ambient
+        // uniform carries the scalar coefficient rather than color * scalar.
+        ambient_color: Vec3::splat(0.13),
         specular_color: Vec3::new(0.05, 0.05, 0.05),
         shininess: 32.0,
-        base_color: Vec3::new(r, g, b),
+        base_color: linear,
         metallic,
         roughness,
         opacity,
@@ -181,14 +188,13 @@ pub fn snapshot_model_styles(
     options: &StepImportOptions,
 ) -> Result<ShapeStyleSnapshot, StepError> {
     options.validate()?;
-    let mut palette: Vec<MaterialNode> = Vec::new();
+    // Keep the fallback slot isolated from the deduplicated styled palette so
+    // replaying the snapshot with new `StepImportOptions` can refresh the
+    // fallback color without recoloring explicitly styled faces.
+    let mut palette: Vec<MaterialNode> =
+        vec![material_from_style(&XcafPrsStyle::default(), options)];
     let mut lookup: HashMap<PaletteKey, u32> = HashMap::new();
-    let default_slot = intern_style_material(
-        &XcafPrsStyle::default(),
-        options,
-        &mut palette,
-        &mut lookup,
-    );
+    let default_slot = 0u32;
     let mut face_styles: HashMap<usize, XcafPrsStyle> = HashMap::new();
     if options.preserve_styles {
         for model_shape in &model.shapes {

@@ -228,12 +228,14 @@ pub struct LineVertexExpanded {
     pub partner: [f32; 3],
     /// Which side of the line: -1.0 (left of direction) or +1.0 (right).
     pub side: f32,
+    /// Endpoint role: 0.0 for the segment start, 1.0 for the segment end.
+    pub end: f32,
 }
 
 impl LineVertexExpanded {
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
-        const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32];
+        const ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Float32];
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<LineVertexExpanded>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,

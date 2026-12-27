@@ -11,6 +11,15 @@ use crate::world::World;
 /// Default overlay name for the navigation cube widget.
 pub const OVERLAY_NAV_CUBE: &str = "nav_cube";
 
+/// Corner anchor for overlay widgets inside a viewport region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
 /// A secondary 3D world composited onto the swapchain after the main film.
 pub struct OverlayViewport {
     pub name: String,
@@ -49,10 +58,33 @@ impl OverlayViewport {
 
     /// Place this overlay at the top-right of `region` (window pixels, Y-down).
     pub fn layout_top_right_of(&mut self, region: ViewportRect, size_px: u32, margin_px: u32) {
+        self.layout_corner_of(region, OverlayCorner::TopRight, size_px, margin_px);
+    }
+
+    /// Place this overlay at a corner of `region` (window pixels, Y-down).
+    pub fn layout_corner_of(
+        &mut self,
+        region: ViewportRect,
+        corner: OverlayCorner,
+        size_px: u32,
+        margin_px: u32,
+    ) {
         let size = size_px.max(1);
         let margin = margin_px;
-        let x = region.x + region.width.saturating_sub(margin.saturating_add(size));
-        let y = region.y.saturating_add(margin);
+        let left = region.x + margin;
+        let right = region
+            .x
+            .saturating_add(region.width.saturating_sub(margin.saturating_add(size)));
+        let top = region.y + margin;
+        let bottom = region
+            .y
+            .saturating_add(region.height.saturating_sub(margin.saturating_add(size)));
+        let (x, y) = match corner {
+            OverlayCorner::TopLeft => (left, top),
+            OverlayCorner::TopRight => (right, top),
+            OverlayCorner::BottomLeft => (left, bottom),
+            OverlayCorner::BottomRight => (right, bottom),
+        };
         self.rect = ViewportRect {
             x,
             y,
@@ -73,7 +105,15 @@ impl OverlayViewport {
         }
         let mut up = up.normalize_or_zero();
         if up.length_squared() < 1.0e-8 || dir.dot(up).abs() > 0.999 {
-            up = if dir.y.abs() > 0.5 { -Vec3::Z } else { Vec3::Y };
+            up = if dir.y.abs() > 0.5 {
+                if dir.y > 0.0 {
+                    -Vec3::Z
+                } else {
+                    Vec3::Z
+                }
+            } else {
+                Vec3::Y
+            };
         }
         self.camera_pos = dir * self.eye_distance;
         self.view = Mat4::look_at_rh(self.camera_pos, Vec3::ZERO, up);

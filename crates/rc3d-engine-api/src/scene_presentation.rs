@@ -403,6 +403,39 @@ impl ScenePresentationConfig {
         }
     }
 
+    /// Mayo/OCCT CAD viewer setup: one white camera headlight plus a neutral
+    /// plaster fallback material. `headlight_direction` is the light travel
+    /// direction (from the camera toward the scene).
+    pub fn mayo_plaster(headlight_direction: [f32; 3]) -> Self {
+        const PLASTER_DIFFUSE: f32 = 0.75;
+        const PLASTER_AMBIENT: f32 = 0.13;
+        const PLASTER_GRAY: [f32; 3] = [0.78, 0.78, 0.78];
+        Self {
+            ensure_camera: true,
+            camera: SceneCameraPreset::default(),
+            ensure_lights: true,
+            lights: vec![LightPreset::Directional {
+                direction: headlight_direction,
+                color: [1.0, 1.0, 1.0],
+                intensity: PLASTER_DIFFUSE * std::f32::consts::PI,
+            }],
+            ensure_material: true,
+            material: MaterialPreset {
+                diffuse_color: PLASTER_GRAY,
+                ambient_color: [PLASTER_AMBIENT; 3],
+                specular_color: [0.02, 0.02, 0.02],
+                shininess: 1.0,
+                base_color: PLASTER_GRAY,
+                metallic: 0.0,
+                roughness: 0.95,
+                opacity: 1.0,
+                double_sided: false,
+                specular_factor: 0.03,
+            },
+            high_contrast: HighContrastPreset::default(),
+        }
+    }
+
     pub fn with_high_contrast(mut self, enabled: bool) -> Self {
         self.high_contrast.enabled = enabled;
         self

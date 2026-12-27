@@ -1,6 +1,6 @@
 //! Import viewer — loads and displays 3D models with an embedded control panel.
 //!
-//! Usage: cargo run -p rc3d-examples --example import_viewer -- <file.stl|file.obj|file.gltf|file.glb|file.fbx|file.step|file.stp> [--step-deflection=<value>] [--step-refine=off|sync|async] [--step-min-scale=<scale>] [--high-contrast=on|off] [--no-panel] [--adaptive-quality=off|on|auto-idle-lock]
+//! Usage: cargo run -p rc3d-examples --example import_viewer -- <file.stl|file.obj|file.gltf|file.glb|file.fbx|file.step|file.stp> [--step-deflection=<value>] [--step-angle=<deg>] [--step-refine=off|sync|async] [--step-min-scale=<scale>] [--high-contrast=on|off] [--no-panel] [--adaptive-quality=off|on|auto-idle-lock]
 
 #[path = "import_viewer/animation.rs"]
 mod animation;
@@ -23,8 +23,13 @@ use rc3d_core::geometry_spec::{
 use rc3d_core::{DisplayMode, NodeId};
 use rc3d_editor::preset_for_import_viewer_panel;
 use rc3d_engine::EngineRegistry;
+use rc3d_engine_api::background::BackgroundSettings;
 use rc3d_engine_api::{
     apply_scene_presentation, CameraController, RefinementBridge, ScenePresentationConfig,
+    StandardView,
+};
+use rc3d_scene::{
+    GetBoundingBoxAction, NodeData, OrthographicCameraNode, SceneGraph, TransformNode,
 };
 use rc3d_examples::common::run_example_with_hooks;
 use rc3d_io::{
@@ -35,7 +40,8 @@ use winit::keyboard::PhysicalKey;
 use crate::animation::ModelAnimationEngine;
 use crate::cli::{
     parse_aa_mode, parse_adaptive_quality_mode, parse_high_contrast, parse_step_deflection,
-    parse_step_min_scale, parse_step_refine_mode, print_import_viewer_help, print_scene_stats,
+    parse_step_angular_deflection, parse_step_min_scale, parse_step_refine_mode,
+    print_import_viewer_help, print_scene_stats,
     StepRefineMode,
 };
 use crate::panel::{
@@ -46,6 +52,76 @@ use crate::scene_helpers::{
     attach_import_debug_overlay, collect_refine_targets, find_brep_edges_transform,
     insert_animation_root,
 };
+
+fn find_first_directional_light(graph: &SceneGraph) -> Option<NodeId> {
+    let mut stack: Vec<NodeId> = graph.roots().to_vec();
+    while let Some(node) = stack.pop() {
+        let Some(entry) = graph.get(node) else {
+            continue;
+        };
+        if matches!(entry.data, NodeData::DirectionalLight(_)) {
+            return Some(node);
+        }
+        stack.extend(entry.children.iter().copied());
+    }
+    None
+}
+
+fn find_first_camera(graph: &SceneGraph) -> Option<NodeId> {
+    let mut stack: Vec<NodeId> = graph.roots().to_vec();
+    while let Some(node) = stack.pop() {
+        let Some(entry) = graph.get(node) else {
+            continue;
+        };
+        if matches!(
+            entry.data,
+            NodeData::PerspectiveCamera(_) | NodeData::OrthographicCamera(_)
+        ) {
+            return Some(node);
+        }
+        stack.extend(entry.children.iter().copied());
+    }
+    None
+}
+
+fn ensure_orthographic_camera(graph: &mut SceneGraph) {
+    let Some(node) = find_first_camera(graph) else {
+        return;
+    };
+    let converted = match graph.get(node).map(|entry| &entry.data) {
+        Some(NodeData::PerspectiveCamera(cam)) => Some(OrthographicCameraNode {
+            position: cam.position,
+            orientation: cam.orientation,
+            height: 2.0,
+            near: cam.near,
+            far: cam.far,
+            aspect: cam.aspect,
+            reverse_depth: cam.reverse_depth,
+        }),
+        _ => None,
+    };
+    if let (Some(cam), Some(entry)) = (converted, graph.get_mut(node)) {
+        entry.data = NodeData::OrthographicCamera(cam);
+    }
+}
+
+fn cli_u32(args: &[String], flag: &str, default: u32) -> u32 {
+    for (index, arg) in args.iter().enumerate() {
+        if arg == flag {
+            if let Some(value) = args.get(index + 1).and_then(|v| v.parse::<u32>().ok()) {
+                return value.max(1);
+            }
+        } else if let Some(value) = arg
+            .strip_prefix(flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            if let Ok(parsed) = value.parse::<u32>() {
+                return parsed.max(1);
+            }
+        }
+    }
+    default
+}
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,rc3d=info"))
@@ -80,6 +156,11 @@ fn main() {
                 Some(value) => rc3d_io::StepDeflection::Absolute(value),
                 None => rc3d_io::StepDeflection::Prs3dHeuristic,
             },
+            angular_deflection_deg: parse_step_angular_deflection(&args)
+                .unwrap_or(rc3d_io::DEFAULT_STEP_ANGULAR_DEFLECTION_DEG),
+            // OCCT's viewer paints unstyled shapes with its default white-gray
+            // appearance; match that instead of the generic importer fallback.
+            fallback_style_color: [1.0, 1.0, 1.0],
             ..Default::default()
         };
         if step_refine == StepRefineMode::Off {
@@ -114,11 +195,20 @@ fn main() {
     };
 
     let mut graph = graph;
-    let presentation = ScenePresentationConfig::cad_default().with_high_contrast(high_contrast);
+    let iso_direction = StandardView::Iso.direction();
+    let headlight_direction = [
+        -iso_direction.x,
+        -iso_direction.y,
+        -iso_direction.z,
+    ];
+    let presentation = ScenePresentationConfig::mayo_plaster(headlight_direction)
+        .with_high_contrast(high_contrast);
     if let Err(err) = apply_scene_presentation(&mut graph, &presentation) {
         eprintln!("Scene presentation error: {err}");
         return;
     }
+    let headlight_node = find_first_directional_light(&graph);
+    ensure_orthographic_camera(&mut graph);
     let anim_root = insert_animation_root(&mut graph);
     let mut refine_targets: Vec<(NodeId, u64)> = Vec::new();
     if let Some(session) = step_session.as_ref() {
@@ -138,13 +228,30 @@ fn main() {
             parse_step_min_scale(&args).unwrap_or(0.1)
         );
     }
+    let scene_aabb = GetBoundingBoxAction::compute_scene_aabb(&graph);
     let (target, orbit_radius) =
         fit_camera_to_scene(&mut graph, CameraFitConfig::default());
-    let debug_overlay_root =
-        attach_import_debug_overlay(&mut graph, anim_root, target, orbit_radius);
+    let debug_overlay_root = if no_panel {
+        graph.add_child(anim_root, NodeData::Transform(TransformNode::default()))
+    } else {
+        attach_import_debug_overlay(&mut graph, anim_root, target, orbit_radius)
+    };
     let brep_edges_root = find_brep_edges_transform(&graph);
-    let ctrl = CameraController::new(target, orbit_radius);
-
+    let mut ctrl = CameraController::new(target, orbit_radius);
+    let capture_width = cli_u32(&args, "--screenshot-width", 800);
+    let capture_height = cli_u32(&args, "--screenshot-height", 600);
+    let capture_aspect = capture_width as f32 / capture_height as f32;
+    const MAYO_FIT_MARGIN: f32 = 0.01;
+    if let Some(ref aabb) = scene_aabb {
+        ctrl.fit_standard_view_orthographic(
+            StandardView::Iso,
+            aabb,
+            capture_aspect,
+            MAYO_FIT_MARGIN,
+        );
+    } else {
+        ctrl.set_standard_view(StandardView::Iso, None);
+    }
     let panel_preset = preset_for_import_viewer_panel();
     let panel_title = panel_preset.config.title.clone();
     let panel_state = Arc::new(Mutex::new(panel_preset.state));
@@ -166,6 +273,9 @@ fn main() {
 
     run_example_with_hooks("Import Viewer", move |engine| {
         engine.load_scene(graph);
+        if let Some(node) = headlight_node {
+            engine.attach_camera_headlight(node);
+        }
         match step_refine {
             StepRefineMode::Off => {}
             StepRefineMode::Sync => {
@@ -221,12 +331,29 @@ fn main() {
                 }
             }
         }
+        engine.set_background(BackgroundSettings::mayo_dark_gradient());
+        panel_state
+            .lock()
+            .expect("panel state lock")
+            .deactivate_all();
         engine.controller = ctrl;
         engine.world_mut().engines = Some(engines);
-        engine.set_display_mode(DisplayMode::ShadedWithEdges);
+        engine.set_display_mode(if std::env::var_os("RC3D_NO_EDGES").is_some() {
+            DisplayMode::Shaded
+        } else {
+            DisplayMode::ShadedWithEdges
+        });
         engine.set_adaptive_quality(adaptive_control);
         engine.continuous_redraw = true;
         if let Some(ref mut r) = engine.renderer {
+            r.set_cad_plaster_shading(true);
+            r.set_shadows_enabled(false);
+            r.set_feature_edge_color([0.14, 0.15, 0.17, 1.0]);
+            let edge_width = std::env::var("RC3D_EDGE_WIDTH")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.5);
+            r.set_feature_edge_width(edge_width);
             match aa_mode {
                 Some("fxaa") => r.set_ldr_fxaa(true),
                 Some("smaa") => r.set_ldr_smaa(true),
@@ -238,10 +365,9 @@ fn main() {
                 }
                 _ => {}
             }
-            // Explicit --aa modes exercise the LDR film path; the default
-            // viewer mode keeps HDR post-processing enabled.
             if aa_mode.is_none() {
-                r.hdr_post_processing = true;
+                r.hdr_post_processing = false;
+                r.set_ldr_fxaa(true);
             }
         }
 

@@ -215,25 +215,30 @@ fn collect_recursive(
                 if clip.z > 1.0 || clip.z < -1.0 {
                     return;
                 }
-                let (tangent, bitangent) = if t.plane_aligned {
+                let surface_locked = t.world_height > 0.0;
+                let (tangent, bitangent) = if surface_locked || t.plane_aligned {
                     ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
                 } else {
                     camera_billboard_basis(world_pos, cam)
                 };
                 let at = t.position.into();
-                let ext = size * 0.02;
-                let height_world = resolve_label_height_world(
-                    ext,
-                    0.5,
-                    size,
-                    at,
-                    bitangent,
-                    model,
-                    vp,
-                    vw as f32,
-                    vh as f32,
-                    ctx.depth_reversed_z,
-                );
+                let height_world = if surface_locked {
+                    t.world_height
+                } else {
+                    let ext = size * 0.02;
+                    resolve_label_height_world(
+                        ext,
+                        0.5,
+                        size,
+                        at,
+                        bitangent,
+                        model,
+                        vp,
+                        vw as f32,
+                        vh as f32,
+                        ctx.depth_reversed_z,
+                    )
+                };
                 ctx.world_labels.push(WorldLabelCommand {
                     string: t.string,
                     model_matrix: model,
@@ -242,6 +247,7 @@ fn collect_recursive(
                     bitangent,
                     height_world,
                     screen_height_px: size,
+                    surface_locked,
                     color: t.color,
                     font_name: font_name(&font),
                     font_style: font_style(&font),

@@ -123,7 +123,7 @@ impl Element for NormalElement {
     fn clone_box(&self) -> Box<dyn Element> { Box::new(self.clone()) }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MaterialElement {
     pub diffuse: Vec3,
     pub ambient: Vec3,

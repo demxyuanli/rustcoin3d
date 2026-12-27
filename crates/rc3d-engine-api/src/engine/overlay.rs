@@ -1,7 +1,7 @@
 use rc3d_core::DisplayMode;
 
 use super::Engine;
-use crate::overlay::OverlayViewport;
+use crate::overlay::{OverlayCorner, OverlayViewport};
 
 impl Engine {
     pub fn add_overlay_viewport(&mut self, viewport: OverlayViewport) {
@@ -20,9 +20,20 @@ impl Engine {
 
     /// Size an overlay in the top-right of the current 3D film (window pixels).
     pub fn layout_overlay_top_right(&mut self, name: &str, size_px: u32, margin_px: u32) {
+        self.layout_overlay_corner(name, OverlayCorner::TopRight, size_px, margin_px);
+    }
+
+    /// Size and position an overlay at a corner of the current 3D film (window pixels).
+    pub fn layout_overlay_corner(
+        &mut self,
+        name: &str,
+        corner: OverlayCorner,
+        size_px: u32,
+        margin_px: u32,
+    ) {
         let region = self.scene_region;
         if let Some(ov) = self.overlay_viewport_mut(name) {
-            ov.layout_top_right_of(region, size_px, margin_px);
+            ov.layout_corner_of(region, corner, size_px, margin_px);
         }
     }
 

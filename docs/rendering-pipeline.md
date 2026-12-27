@@ -65,6 +65,10 @@ Scene Graph → RenderAction → DrawCall[] ──┐
 26. **Viewport grid** — Configurable work-plane grid (`rc3d_render::GridSettings`):
     XY/XZ/YZ plane, rectangular or circular layout, lines or point modes,
     adjustable origin/step/size/rotation/divisions and base/tenth colors.
+    `fill_viewport` expands the rectangular grid to the camera-visible work-plane
+    footprint (`effective_grid_settings_for_view`) and coarsens the step by
+    decades when the line budget is exceeded, so the grid spans the viewport at
+    any zoom instead of ending as a finite patch.
     Optional world-origin XYZ trihedron and mesh-node vertex markers
     (`show_origin_trihedron`, `show_mesh_nodes`) share the same line overlay pass.
 27. **Viewport borders** — Multi-viewport split dividers
@@ -337,8 +341,10 @@ edge-bearing display modes to `Shaded`.
 | Flat | Flat (no lighting) | Flat color vertex shader |
 
 Feature edges and full wireframe both use the expanded-quad `line_aa.wgsl`
-pipeline (pixel-space expansion, configurable core width plus a 0.8px AA
-feather). `Renderer.feature_edge_color` / `set_feature_edge_color` and
+pipeline (pixel-space expansion, SDF core half-width = `feature_edge_width * 0.4`
+clamped to `>= 0.15px`, plus a 0.6px AA feather; the fragment shader caps peak
+coverage at 0.88 so AA quads meeting at shared endpoints stay soft dark-gray
+rather than stacking into hard black). `Renderer.feature_edge_color` / `set_feature_edge_color` and
 `Renderer.feature_edge_width` / `set_feature_edge_width` (0.5..=6.0 px,
 default 1.0) are exposed publicly and mirrored in `DisplaySettings`; the
 Studio/Editor render inspector edits both. GPU meshes cache expanded vertex
@@ -495,7 +501,7 @@ Features matched against Mayo CAD (OpenCASCADE AIS/Prs3d/V3d):
 |---|---|
 | `Graphic3d_NOM_PLASTER` default CAD material | `MaterialNode::plaster()` / `MaterialElement::plaster()` / `Material::plaster()` presets; `Renderer::set_cad_plaster_shading(true)` forces matte PBR/Phong shading (metallic 0, roughness 0.95, near-zero specular) across opaque, transparent, instanced and meshlet draw paths |
 | `SetIsoOnTriangulation(true)` parametric curves | `EdgeSetKind::Iso` edge set emitted by `NurbsGeometrySpecBuilder`; `GeometrySpec::feature_edges()` / `wire_edges()` include isolines |
-| `Aspect_Grid` privileged planes / circular / points | `rc3d_render::grid::GridSettings` (plane, kind, draw mode, origin, step, size, rotation, divisions, base/tenth colors) driven by Studio/Editor render inspector |
+| `Aspect_Grid` privileged planes / circular / points | `rc3d_render::grid::GridSettings` (plane, kind, draw mode, origin, step, size, rotation, divisions, base/tenth colors, `auto_fit`, `fill_viewport`) driven by Studio/Editor render inspector; `fill_viewport` derives the rectangular grid extent from the view-projection work-plane footprint |
 | Viewer origin trihedron | `Renderer::show_origin_trihedron` + `origin_trihedron_size` drawn by `pass_origin_trihedron` |
 | `MeshVS_DA_DisplayNodes` | `Renderer::show_mesh_nodes` draws world-space vertex crosses derived from mesh draw calls (`pass_mesh_node_markers`) |
 | Section capping + hatching | Already covered by `SectionPlaneNode` / `SectionCapStyle` and `section_cap.wgsl` / `section_cap_mesh.wgsl` |

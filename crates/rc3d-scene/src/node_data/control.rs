@@ -221,6 +221,11 @@ pub struct Text3Node {
     /// When true, the label lies on the parent transform XY plane instead of billboarding.
     #[serde(default)]
     pub plane_aligned: bool,
+    /// When greater than zero, the label is painted onto the parent transform XY
+    /// plane at this world-space height. It foreshortens with the plane, keeps
+    /// its quad inside the surface, and never billboards; `size` is ignored.
+    #[serde(default)]
+    pub world_height: f32,
 }
 
 impl Default for Text3Node {
@@ -231,6 +236,7 @@ impl Default for Text3Node {
             size: 16.0,
             color: [1.0, 1.0, 1.0, 1.0],
             plane_aligned: false,
+            world_height: 0.0,
         }
     }
 }

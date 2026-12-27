@@ -446,6 +446,7 @@ fn pbr_shade(in: VertexOutput) -> vec4<f32> {
     let roughness = clamp(u.pbr_metallic_roughness.y, 0.04, 1.0);
 #endif
     let anisotropy = clamp(u.pbr_metallic_roughness.z, 0.0, 1.0);
+    let plaster_shading = u.pbr_metallic_roughness.w > 0.5;
     let use_aniso = anisotropy > 0.001;
     var aniso_t = vec3<f32>(1.0, 0.0, 0.0);
     var aniso_b = vec3<f32>(0.0, 1.0, 0.0);
@@ -547,7 +548,8 @@ fn pbr_shade(in: VertexOutput) -> vec4<f32> {
             let geo = geometry_smith(n_dot_v, n_dot_l, roughness);
             spec = (ndf * geo / max(4.0 * n_dot_v * n_dot_l, 0.001)) * fresnel_schlick(h_dot_v, f0);
         }
-        let kd = (1.0 - fresnel_schlick(n_dot_l, f0)) * (1.0 - metallic);
+        // Plaster uses a plain Lambert diffuse term; no Fresnel attenuation.
+        let kd = (1.0 - metallic) * select(1.0 - fresnel_schlick(n_dot_l, f0), vec3<f32>(1.0), plaster_shading);
         let diffuse = kd * albedo / PI;
         lo += (diffuse + spec) * light_color * n_dot_l * sh;
     }
@@ -557,29 +559,35 @@ fn pbr_shade(in: VertexOutput) -> vec4<f32> {
     // especially for complex concave models (engines, interiors).
     let scene_ambient = u.ambient_color.xyz * albedo * (1.0 - metallic);
 
+    // OCCT plaster shading (Graphic3d_NOM_PLASTER) is a pure Phong/DirLight
+    // model with only ambient + diffuse (and a tiny specular) terms; it does
+    // not receive environment/IBL lighting.
+    var color = lo + scene_ambient;
+    if (!plaster_shading) {
 #ifdef HAS_IBL
-    var r = reflect(-v, n);
-    if (use_aniso) {
-        let aniso_tangent = cross(aniso_b, v);
-        let aniso_normal = cross(aniso_tangent, aniso_b);
-        if (dot(aniso_tangent, aniso_tangent) > 1e-8 && dot(aniso_normal, aniso_normal) > 1e-8) {
-            let bent = normalize(mix(n, normalize(aniso_normal), anisotropy));
-            r = reflect(-v, bent);
+        var r = reflect(-v, n);
+        if (use_aniso) {
+            let aniso_tangent = cross(aniso_b, v);
+            let aniso_normal = cross(aniso_tangent, aniso_b);
+            if (dot(aniso_tangent, aniso_tangent) > 1e-8 && dot(aniso_normal, aniso_normal) > 1e-8) {
+                let bent = normalize(mix(n, normalize(aniso_normal), anisotropy));
+                r = reflect(-v, bent);
+            }
         }
-    }
-    let f = fresnel_schlick_roughness(n_dot_v, f0, roughness);
+        let f = fresnel_schlick_roughness(n_dot_v, f0, roughness);
 
-    let ibl_kd = (1.0 - f) * (1.0 - metallic);
-    let diffuse_ibl = (g.ibl_diffuse.xyz + sh_irradiance(n)) * albedo * ibl_kd;
+        let ibl_kd = (1.0 - f) * (1.0 - metallic);
+        let diffuse_ibl = (g.ibl_diffuse.xyz + sh_irradiance(n)) * albedo * ibl_kd;
 
-    let prefiltered_color = sample_prefiltered_envmap(r, roughness);
-    let env_brdf = textureSample(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, roughness)).rg;
-    let specular_ibl = prefiltered_color * (f * env_brdf.x + env_brdf.y);
+        let prefiltered_color = sample_prefiltered_envmap(r, roughness);
+        let env_brdf = textureSample(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, roughness)).rg;
+        let specular_ibl = prefiltered_color * (f * env_brdf.x + env_brdf.y);
 
-    var color = lo + diffuse_ibl + specular_ibl + scene_ambient;
+        color = color + diffuse_ibl + specular_ibl;
 #else
-    var color = lo + scene_ambient + sh_irradiance(n) * albedo * (1.0 - metallic);
+        color = color + sh_irradiance(n) * albedo * (1.0 - metallic);
 #endif
+    }
 
     // Emissive contribution
 #ifdef HAS_EMISSIVE_TEX

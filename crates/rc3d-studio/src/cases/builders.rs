@@ -249,6 +249,7 @@ pub fn anim_spin() -> SceneGraph {
             size: 18.0,
             color: [1.0, 1.0, 1.0, 1.0],
             plane_aligned: false,
+            world_height: 0.0,
         }),
     );
     g
@@ -406,6 +407,7 @@ pub fn text3d_billboard() -> SceneGraph {
             size: 22.0,
             color: [1.0, 0.95, 0.4, 1.0],
             plane_aligned: false,
+            world_height: 0.0,
         }),
     );
     let bb = g.add_child(root, NodeData::Separator(SeparatorNode));
@@ -541,6 +543,7 @@ pub fn annotation_demo() -> SceneGraph {
             size: 16.0,
             color: [1.0, 0.85, 0.2, 1.0],
             plane_aligned: false,
+            world_height: 0.0,
         }),
     );
     g.add_child(

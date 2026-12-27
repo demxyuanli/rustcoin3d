@@ -82,6 +82,19 @@ pub(super) fn encode_swapchain_overlays(
 
     let ti_hud = renderer.gpu_timer.begin(&mut encoder, "HUD+Overlay");
 
+    // Datum reference planes render beneath the work-plane grid so the grid
+    // lines stay crisp over translucent plane fills.
+    if !renderer.overlay_pass && renderer.reference_planes.enabled {
+        pass_grid::pass_reference_planes(
+            renderer,
+            &mut encoder,
+            view,
+            &depth_view,
+            renderer.frame.scene_vp,
+            ctx.depth_reversed_z,
+        );
+    }
+
     // Work-plane grid overlay
     if renderer.grid_enabled {
         pass_grid::pass_grid(
@@ -236,8 +249,12 @@ pub(super) fn encode_swapchain_overlays(
 
     // Borrow occlusion data without cloning (~0.5 MB/frame at 1080p).
     let occlusion = renderer.frame.occlusion_data.take();
-    // Static frame: reuse cached projection output.
-    let is_static = renderer.frame.bvh_fully_static && renderer.frame.static_frame_count >= 2;
+    // Static frame: reuse cached projection output. Overlay tiles render a
+    // separate scene/world, so the main film's cached markup/labels must not
+    // be reused for them.
+    let is_static = !renderer.overlay_pass
+        && renderer.frame.bvh_fully_static
+        && renderer.frame.static_frame_count >= 2;
     if !is_static {
         let (projected, wl) = pass_markup::compute_projected_markup(
             renderer,

@@ -532,16 +532,26 @@ pub(super) fn draw_opaque_triangle_batches(
             }
 
             if !indirect_args.is_empty() {
-                let indirect_buf = renderer
-                    .gpu
-                    .draw_bufs
-                    .standard_indirect_buf
-                    .as_ref()
-                    .unwrap();
                 let arg_stride = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>();
                 if upload_buffers {
-                    let mut indirect_bytes: Vec<u8> =
-                        Vec::with_capacity(indirect_args.len() * arg_stride);
+                    let needed_bytes = indirect_args.len() * arg_stride;
+                    let needs_grow = renderer
+                        .gpu
+                        .draw_bufs
+                        .standard_indirect_buf
+                        .as_ref()
+                        .map_or(true, |b| b.size() < needed_bytes as u64);
+                    if needs_grow {
+                        let new_cap = indirect_args.len().next_power_of_two().max(16384);
+                        let grown = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("Standard Indirect Args"),
+                            size: (new_cap * arg_stride) as u64,
+                            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        renderer.gpu.draw_bufs.standard_indirect_buf = Some(grown);
+                    }
+                    let mut indirect_bytes: Vec<u8> = Vec::with_capacity(needed_bytes);
                     for arg in indirect_args.iter() {
                         indirect_bytes.extend_from_slice(bytemuck::bytes_of(&arg.index_count));
                         indirect_bytes.extend_from_slice(bytemuck::bytes_of(&arg.instance_count));
@@ -549,10 +559,22 @@ pub(super) fn draw_opaque_triangle_batches(
                         indirect_bytes.extend_from_slice(bytemuck::bytes_of(&arg.base_vertex));
                         indirect_bytes.extend_from_slice(bytemuck::bytes_of(&arg.first_instance));
                     }
+                    let indirect_buf = renderer
+                        .gpu
+                        .draw_bufs
+                        .standard_indirect_buf
+                        .as_ref()
+                        .unwrap();
                     renderer
                         .queue
                         .write_buffer(indirect_buf, 0, &indirect_bytes);
                 }
+                let indirect_buf = renderer
+                    .gpu
+                    .draw_bufs
+                    .standard_indirect_buf
+                    .as_ref()
+                    .unwrap();
                 let mut batch_start = 0u32;
                 let mut current_mesh: Option<crate::gpu_resource::MeshId> = None;
                 let mut current_mat_key: Option<u64> = None;
@@ -852,7 +874,8 @@ pub(crate) fn draw_shading(plaster: bool, dc: &crate::render_action::DrawCall) -
         DrawShading {
             specular_color: [0.02, 0.02, 0.02, 1.0],
             shininess: [1.0, 0.0, 0.0, 0.0],
-            pbr_metallic_roughness: [0.0, 0.95, 0.0, 0.0],
+            // w = 1.0 selects the OCCT plaster path in pbr.wgsl (no IBL).
+            pbr_metallic_roughness: [0.0, 0.95, 0.0, 1.0],
             pbr_clearcoat: [0.0, 0.0, 0.0, 1.3],
             pbr_sheen: [0.0, 0.0, 0.0, 0.0],
             pbr_specular: [1.0, 1.0, 1.0, 0.03],

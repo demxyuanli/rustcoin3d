@@ -11,7 +11,7 @@ pub struct BackgroundSettings {
 }
 
 impl BackgroundSettings {
-    /// Mayo / OCCT default CAD viewport gradient (`#8094FF` top to `#FFFFFF` bottom).
+    /// Mayo classic viewport gradient (`#8094FF` top to `#FFFFFF` bottom).
     pub fn mayo_cad_gradient() -> Self {
         let top = [0.502, 0.580, 1.0, 1.0];
         Self {
@@ -21,6 +21,32 @@ impl BackgroundSettings {
             clear_color: top,
             top_color: top,
             bot_color: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    /// Mayo dark viewport gradient (`#646464` top to `#C8C8C8` bottom).
+    ///
+    /// Background colors are drawn in linear light and encoded to sRGB on
+    /// output, so the reference sRGB endpoints are converted to linear here.
+    pub fn mayo_dark_gradient() -> Self {
+        fn srgb_to_linear(c: f32) -> f32 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let top_gray = srgb_to_linear(100.0 / 255.0);
+        let bot_gray = srgb_to_linear(200.0 / 255.0);
+        let top = [top_gray, top_gray, top_gray, 1.0];
+        let bot = [bot_gray, bot_gray, bot_gray, 1.0];
+        Self {
+            mode: BgMode::VerticalGradient,
+            image_fit: ImageFit::Stretch,
+            image_path: None,
+            clear_color: top,
+            top_color: top,
+            bot_color: bot,
         }
     }
 }

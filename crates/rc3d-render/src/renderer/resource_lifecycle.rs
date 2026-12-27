@@ -6,6 +6,16 @@ use crate::gpu_resource::MeshId;
 use crate::gpu_skinning::GpuSkinningPass;
 use crate::render_action::DrawCall;
 
+/// SplitMix64 finalizer: spreads pointer bits across the whole 64-bit key space
+/// so combined pointer keys do not cancel high heap-base bits.
+#[inline]
+fn mix_mesh_key(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 impl super::Renderer {
     /// Reset uniform pools and mesh-pool upload counters at frame start.
     pub(crate) fn begin_frame_gpu_resources(&mut self) {
@@ -59,12 +69,15 @@ impl super::Renderer {
                 }
             } else {
                 let base_hash = dc.mesh_hash.unwrap_or_else(|| {
-                    let p = Arc::as_ptr(&dc.vertices) as u64;
-                    let i = dc.indices.as_ref().map_or(0u64, |a| Arc::as_ptr(a) as u64);
+                    let p = mix_mesh_key(Arc::as_ptr(&dc.vertices) as u64);
+                    let i = dc
+                        .indices
+                        .as_ref()
+                        .map_or(0u64, |a| mix_mesh_key(Arc::as_ptr(a) as u64).rotate_left(32));
                     p ^ i
                 });
                 let hash = if let Some(ref skin) = dc.skinning {
-                    base_hash ^ (Arc::as_ptr(skin) as u64)
+                    base_hash ^ mix_mesh_key(Arc::as_ptr(skin) as u64).rotate_left(16)
                 } else {
                     base_hash
                 };

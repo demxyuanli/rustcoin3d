@@ -442,7 +442,7 @@ pub fn nav_cube_overlay() -> OverlayViewport {
         let tf = graph.add_child(
             isol,
             NodeData::Transform(TransformNode::from_trs(
-                center + face.normal * 0.045,
+                center + face.normal * 0.003,
                 rotation,
                 Vec3::ONE,
             )),
@@ -455,6 +455,7 @@ pub fn nav_cube_overlay() -> OverlayViewport {
                 size: 11.0,
                 color: [0.12, 0.14, 0.18, 1.0],
                 plane_aligned: true,
+                world_height: 0.62,
             }),
         );
         if let Some(e) = graph.get_mut(text_id) {

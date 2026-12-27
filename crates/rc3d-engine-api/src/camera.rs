@@ -137,7 +137,9 @@ impl StandardView {
             Self::Back => Vec3::new(0.0, 0.0, -1.0),
             Self::Left => Vec3::new(-1.0, 0.0, 0.0),
             Self::Right => Vec3::new(1.0, 0.0, 0.0),
-            Self::Iso => Vec3::new(1.0, 0.85, 1.0).normalize(),
+            // OCCT V3d_XposYnegZpos (1, -1, 1) in Z-up coordinates maps to
+            // (1, 1, 1) under the STEP Z-up to render Y-up conversion.
+            Self::Iso => Vec3::new(1.0, 1.0, 1.0).normalize(),
         }
     }
 
@@ -181,6 +183,9 @@ pub struct CameraController {
     pub yaw: f32,
     pub pitch: f32,
     pub up: Vec3,
+    /// Orthographic view height per unit camera distance (zoom keeps height
+    /// proportional to distance). Perspective cameras ignore this value.
+    pub ortho_height_scale: f32,
     /// Middle mouse held: apply orbit deltas on drag.
     pub middle_orbit_held: bool,
     /// Left mouse held: orbit (click-without-drag can still pick in the viewer).
@@ -211,6 +216,7 @@ impl CameraController {
             yaw: 0.0,
             pitch: 0.4,
             up: Vec3::Y,
+            ortho_height_scale: 1.2,
             middle_orbit_held: false,
             left_orbit_held: false,
             panning: false,
@@ -426,18 +432,101 @@ impl CameraController {
     /// Orient the camera to a CAD standard view and, when `aabb` is provided,
     /// frame it with [`CAD_VIEW_FIT_FACTOR`]. Returns the camera distance.
     pub fn set_standard_view(&mut self, view: StandardView, aabb: Option<&Aabb>) -> f32 {
+        self.set_standard_view_with_factor(view, aabb, CAD_VIEW_FIT_FACTOR)
+    }
+
+    /// Orient the camera to a CAD standard view and frame `aabb` with an
+    /// explicit radius-to-distance multiplier. Returns the camera distance.
+    pub fn set_standard_view_with_factor(
+        &mut self,
+        view: StandardView,
+        aabb: Option<&Aabb>,
+        fit_factor: f32,
+    ) -> f32 {
         self.clear_motion();
         let center = aabb.map(|b| b.center()).unwrap_or(self.target);
         let distance = match aabb {
             Some(b) => {
                 let radius = (b.size().length() * 0.5).max(CAD_FRAME_MIN_RADIUS);
-                (radius * CAD_VIEW_FIT_FACTOR).max(0.5)
+                let factor = if fit_factor.is_finite() && fit_factor > 0.0 {
+                    fit_factor
+                } else {
+                    CAD_VIEW_FIT_FACTOR
+                };
+                (radius * factor).max(0.5)
             }
             None => self.distance.max(0.1),
         };
         let eye = center + view.direction() * distance;
         self.look_from(center, eye, view.up());
         self.distance
+    }
+
+    /// Orient the camera to a CAD standard view with an orthographic fit that
+    /// mirrors OCCT's `Graphic3d_Camera::FitMinMax` plus `V3d_View::FitAll`:
+    /// fit the projected AABB to the viewport (centered on the AABB center)
+    /// and enlarge by `margin` (0.01 in OCCT). Returns the orthographic view
+    /// height that was requested.
+    pub fn fit_standard_view_orthographic(
+        &mut self,
+        view: StandardView,
+        aabb: &Aabb,
+        aspect: f32,
+        margin: f32,
+    ) -> f32 {
+        let aspect = if aspect.is_finite() && aspect > 1.0e-4 {
+            aspect
+        } else {
+            1.0
+        };
+        let margin = if margin.is_finite() { margin.clamp(0.0, 0.5) } else { 0.01 };
+        let dir = view.direction();
+        let forward = -dir;
+        let up_hint = view.up();
+        let mut right = forward.cross(up_hint);
+        if right.length_squared() < 1.0e-8 {
+            right = Vec3::X;
+        }
+        let right = right.normalize();
+        let cam_up = right.cross(forward).normalize();
+        let center = aabb.center();
+        let mut min_x = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut min_y = f32::MAX;
+        let mut max_y = f32::MIN;
+        let mut min_depth = f32::MAX;
+        let mut max_depth = f32::MIN;
+        for ix in 0..2 {
+            let x = if ix == 0 { aabb.min.x } else { aabb.max.x };
+            for iy in 0..2 {
+                let y = if iy == 0 { aabb.min.y } else { aabb.max.y };
+                for iz in 0..2 {
+                    let z = if iz == 0 { aabb.min.z } else { aabb.max.z };
+                    let rel = Vec3::new(x, y, z) - center;
+                    let px = rel.dot(right);
+                    let py = rel.dot(cam_up);
+                    let pd = rel.dot(dir);
+                    min_x = min_x.min(px);
+                    max_x = max_x.max(px);
+                    min_y = min_y.min(py);
+                    max_y = max_y.max(py);
+                    min_depth = min_depth.min(pd);
+                    max_depth = max_depth.max(pd);
+                }
+            }
+        }
+        let width = (max_x - min_x).max(0.0);
+        let height = (max_y - min_y).max(0.0);
+        let depth = (max_depth - min_depth).max(0.0);
+        let fit_scale = (width / aspect).max(height).max(CAD_FRAME_MIN_RADIUS);
+        let ortho_height = fit_scale * (1.0 + margin);
+        let distance = depth
+            .max(ortho_height)
+            .max(CAD_FRAME_MIN_RADIUS)
+            .max(0.5);
+        self.look_from(center, center + dir * distance, up_hint);
+        self.ortho_height_scale = ortho_height / distance;
+        ortho_height
     }
 
     /// Point the camera at a view preset.
@@ -459,7 +548,15 @@ impl CameraController {
         self.clear_motion();
         self.pitch = d.y.clamp(-1.0, 1.0).asin();
         self.yaw = d.x.atan2(d.z);
-        self.up = if d.y.abs() > 0.999 { -Vec3::Z } else { Vec3::Y };
+        self.up = if d.y.abs() > 0.999 {
+            if d.y > 0.0 {
+                -Vec3::Z
+            } else {
+                Vec3::Z
+            }
+        } else {
+            Vec3::Y
+        };
         self.position_changed.set(true);
     }
 
@@ -471,7 +568,7 @@ impl CameraController {
         let orientation = Mat4::look_at_rh(eye, self.target, self.up);
         let near = (self.distance * 0.001).max(0.01);
         let far = (self.distance * 20.0).max(100.0);
-        let ortho_height = self.distance * 1.2;
+        let ortho_height = self.distance * self.ortho_height_scale;
 
         let mut changed = false;
         let mut write = false;

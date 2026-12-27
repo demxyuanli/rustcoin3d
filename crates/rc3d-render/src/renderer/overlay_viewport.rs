@@ -140,7 +140,14 @@ impl super::Renderer {
             if self.gpu.depth_texture.is_none() {
                 self.create_depth_texture_at(vw, vh);
             }
-            self.render_draw_calls_core(
+            // Overlay worlds reuse the main scene's sorted draw orders only if
+            // isolated: save the main frame's cached orders, let the overlay
+            // rebuild its own, then restore so neither frame pollutes the other.
+            let saved_solid_order = std::mem::take(&mut self.frame.solid_order_buf);
+            let saved_edge_order = std::mem::take(&mut self.frame.edge_order_buf);
+            let saved_selected_order = std::mem::take(&mut self.frame.selected_order_buf);
+            let saved_transparent_order = std::mem::take(&mut self.frame.transparent_order_buf);
+            let stats = self.render_draw_calls_core(
                 draw_calls,
                 scene,
                 None,
@@ -151,7 +158,12 @@ impl super::Renderer {
                     height_px: vh,
                 },
                 Some((projection, projection.inverse())),
-            )
+            );
+            self.frame.solid_order_buf = saved_solid_order;
+            self.frame.edge_order_buf = saved_edge_order;
+            self.frame.selected_order_buf = saved_selected_order;
+            self.frame.transparent_order_buf = saved_transparent_order;
+            stats
         };
         // Keep this tile's depth for transparent composite (discard uncleared pixels).
         let tile_depth = self.gpu.depth_texture.take();

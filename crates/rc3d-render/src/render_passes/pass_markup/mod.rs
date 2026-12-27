@@ -334,6 +334,7 @@ pub fn pass_markup(
                 surface_w as f32,
                 surface_h as f32,
                 depth_reversed_z,
+                renderer.overlay_pass,
                 renderer.frame.scene_camera_pos,
                 font,
             );

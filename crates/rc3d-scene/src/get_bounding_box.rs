@@ -173,9 +173,32 @@ impl SceneVisitor for GetBoundingBoxAction {
             NodeData::IndexedFaceSet(ifs) => {
                 let model = self.state.model_matrix();
                 if let Some(spec) = &ifs.geometry_spec {
-                    if let Ok(resolved) = crate::geometry_view::resolve_face_set_from_spec(spec) {
-                        for p in &resolved.positions {
-                            let wp = model.transform_point3(*p);
+                    let local = spec.aabb();
+                    if model == Mat4::IDENTITY {
+                        self.bounding_box = self.bounding_box.union(&local);
+                    } else if local.min.x.is_finite()
+                        && local.min.y.is_finite()
+                        && local.min.z.is_finite()
+                        && local.max.x.is_finite()
+                        && local.max.y.is_finite()
+                        && local.max.z.is_finite()
+                        && local.min.x <= local.max.x
+                        && local.min.y <= local.max.y
+                        && local.min.z <= local.max.z
+                    {
+                        let mut world = Aabb::empty();
+                        for &x in &[local.min.x, local.max.x] {
+                            for &y in &[local.min.y, local.max.y] {
+                                for &z in &[local.min.z, local.max.z] {
+                                    let wp = model.transform_point3(Vec3::new(x, y, z));
+                                    world = world.union(&Aabb::from_point(wp));
+                                }
+                            }
+                        }
+                        self.bounding_box = self.bounding_box.union(&world);
+                    } else {
+                        for v in &spec.vertices {
+                            let wp = model.transform_point3(Vec3::from_array(v.position));
                             self.bounding_box =
                                 self.bounding_box.union(&Aabb::from_point(wp));
                         }

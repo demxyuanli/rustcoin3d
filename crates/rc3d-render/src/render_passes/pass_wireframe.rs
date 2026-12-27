@@ -1,3 +1,4 @@
+use super::pass_edge::{EDGE_AA_FEATHER_PX, EDGE_HALF_WIDTH_MIN_PX, EDGE_HALF_WIDTH_SCALE};
 use super::PassContext;
 use crate::gpu_resource::EdgeLineKind;
 use crate::vertex::LineUniforms;
@@ -34,8 +35,9 @@ pub(super) fn pass_wireframe(
     renderer.gpu.line_pool.reset();
     let viewport_w = renderer.current_pass_viewport().width.max(1) as f32;
     let viewport_h = renderer.current_pass_viewport().height.max(1) as f32;
-    let half_width_px = (renderer.feature_edge_width * 0.5).max(0.25);
-    let aa_px = 0.8;
+    let half_width_px =
+        (renderer.feature_edge_width * EDGE_HALF_WIDTH_SCALE).max(EDGE_HALF_WIDTH_MIN_PX);
+    let aa_px = EDGE_AA_FEATHER_PX;
 
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Wireframe Pass (AA)"),

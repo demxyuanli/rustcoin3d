@@ -36,24 +36,40 @@ impl RenderCollector {
         // matching three.js BufferGeometry.groups. Slicing into new Vecs uploaded as
         // separate meshes and caused coplanar z-fighting / shadow acne flicker.
         let index_len = indices.len() as u32;
-        for (i, group) in groups.iter().enumerate() {
-            if group.count == 0 {
-                continue;
-            }
-            if group.start >= index_len {
+        let palette_materials: Vec<rc3d_scene::element::MaterialElement> = palette
+            .iter()
+            .map(|mat| {
+                material_element_for_node(mat, None, self.material_library.as_ref())
+            })
+            .collect();
+        // Resolve groups to (start, count, material) runs. Consecutive parts that
+        // use the same material and cover contiguous index ranges are merged into
+        // one draw call: a B-Rep solid authored as one part per face otherwise
+        // turns every face into its own draw call (tens of thousands per frame).
+        let mut runs: Vec<(u32, u32, rc3d_scene::element::MaterialElement)> = Vec::new();
+        for group in groups.iter() {
+            if group.count == 0 || group.start >= index_len {
                 continue;
             }
             let count = group.count.min(index_len - group.start);
             if count == 0 {
                 continue;
             }
-            if let Some(mat) = palette.get(group.material_index as usize) {
-                self.state
-                    .set_material(material_element_for_node(mat, None, self.material_library.as_ref()));
-            } else {
-                self.state.set_material(saved.clone());
+            let material = palette_materials
+                .get(group.material_index as usize)
+                .cloned()
+                .unwrap_or_else(|| saved.clone());
+            if let Some((run_start, run_count, run_material)) = runs.last_mut() {
+                if *run_start + *run_count == group.start && *run_material == material {
+                    *run_count += count;
+                    continue;
+                }
             }
-            let (feat, full, sil, meshlets) = if i == 0 {
+            runs.push((group.start, count, material));
+        }
+        for (draw_index, (start, count, material)) in runs.into_iter().enumerate() {
+            self.state.set_material(material);
+            let (feat, full, sil, meshlets) = if draw_index == 0 {
                 (
                     edge_feature.clone(),
                     edge_full.clone(),
@@ -81,7 +97,7 @@ impl RenderCollector {
                 fidelity,
             );
             if let Some(dc) = self.draw_calls.last_mut() {
-                dc.index_first = group.start;
+                dc.index_first = start;
                 dc.index_draw_count = count;
             }
         }

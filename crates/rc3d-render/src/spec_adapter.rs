@@ -9,7 +9,8 @@ use rc3d_core::fidelity::GeometryFidelity;
 use rc3d_core::geometry_spec::{GeometryPart, GeometrySpec, GeometrySpecKey};
 use rc3d_core::math::Vec3;
 use rc3d_core::Aabb;
-use std::collections::{HashMap, VecDeque};
+use lru::LruCache;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crate::vertex::Vertex;
@@ -124,83 +125,75 @@ pub fn decode_geometry_spec(spec: &GeometrySpec) -> DecodedGeometrySpec {
 /// Keys come from the document itself, so the render side can invalidate or
 /// refresh when a geometry producer delivers a new revision without knowing
 /// the producer's type or implementation.
+/// Default capacity: an assembly scene with thousands of shapes must fit in
+/// one traversal, otherwise every frame misses the cache, re-decodes every
+/// document and forces the renderer to re-upload every GPU mesh.
+pub const DEFAULT_GEOMETRY_SPEC_CACHE_CAPACITY: usize = 8192;
+
 #[derive(Debug)]
 pub struct GeometrySpecCache {
-    entries: HashMap<GeometrySpecKey, Arc<DecodedGeometrySpec>>,
-    order: VecDeque<GeometrySpecKey>,
-    max_entries: usize,
+    cache: LruCache<GeometrySpecKey, Arc<DecodedGeometrySpec>>,
 }
 
 impl Default for GeometrySpecCache {
     fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            max_entries: 256,
-        }
+        Self::with_capacity(DEFAULT_GEOMETRY_SPEC_CACHE_CAPACITY)
     }
 }
 
 impl GeometrySpecCache {
     pub fn with_capacity(max_entries: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            max_entries: max_entries.max(1),
+            cache: LruCache::new(NonZeroUsize::new(max_entries.max(1)).unwrap()),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.cache.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.cache.is_empty()
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        self.cache.clear();
     }
 
     /// Remove every decoded entry belonging to `spec_id` (all revisions).
     pub fn invalidate_spec(&mut self, spec_id: u64) {
-        self.entries.retain(|k, _| k.spec_id != spec_id);
-        self.order.retain(|k| k.spec_id != spec_id);
+        let keys: Vec<GeometrySpecKey> = self
+            .cache
+            .iter()
+            .filter(|(k, _)| k.spec_id == spec_id)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            self.cache.pop(&key);
+        }
     }
 
     /// Remove every revision of `spec_id` except `source_revision`.
     pub fn retain_revision(&mut self, spec_id: u64, source_revision: u64) {
-        self.entries
-            .retain(|k, _| k.spec_id != spec_id || k.source_revision == source_revision);
-        self.order
-            .retain(|k| k.spec_id != spec_id || k.source_revision == source_revision);
+        let keys: Vec<GeometrySpecKey> = self
+            .cache
+            .iter()
+            .filter(|(k, _)| k.spec_id == spec_id && k.source_revision != source_revision)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            self.cache.pop(&key);
+        }
     }
 
     /// Return the decoded form of `spec`, decoding and caching it on first use.
     pub fn acquire(&mut self, spec: &GeometrySpec) -> (GeometrySpecKey, Arc<DecodedGeometrySpec>) {
         let key = spec.key();
-        if let Some(hit) = self.entries.get(&key) {
-            // Refresh recency for LRU ordering.
-            if let Some(pos) = self.order.iter().position(|k| *k == key) {
-                self.order.remove(pos);
-                self.order.push_back(key);
-            }
+        if let Some(hit) = self.cache.get(&key) {
             return (key, Arc::clone(hit));
         }
         let decoded = Arc::new(decode_geometry_spec(spec));
-        self.insert_decoded(key, Arc::clone(&decoded));
+        self.cache.put(key, Arc::clone(&decoded));
         (key, decoded)
-    }
-
-    fn insert_decoded(&mut self, key: GeometrySpecKey, decoded: Arc<DecodedGeometrySpec>) {
-        while self.entries.len() >= self.max_entries {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
-        self.entries.insert(key, decoded);
-        self.order.push_back(key);
     }
 }

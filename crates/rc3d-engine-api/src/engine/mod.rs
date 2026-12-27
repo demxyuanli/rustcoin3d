@@ -111,6 +111,10 @@ pub struct Engine {
     /// Nodes hidden from rendering (e.g. via editor Hide command).
     pub hidden_nodes: HashSet<NodeId>,
 
+    /// Directional light nodes kept aligned with the active camera view
+    /// (CAD camera headlight).
+    pub camera_relative_lights: Vec<NodeId>,
+
     /// Named visual styles (HOOPS-style catalog) applied to subtrees.
     pub visual_styles: VisualStyleLibrary,
 
@@ -140,6 +144,9 @@ pub struct Engine {
     last_traversal_collector_cache_rev: u64,
     /// Cache key for stereo eye matrices: (graph ptr, graph state revision, width, height).
     stereo_eyes_key: (usize, u64, u32, u32),
+    /// Cache for whether the current scene graph contains a camera node:
+    /// (graph ptr, graph state revision, has_camera).
+    camera_node_cache: Option<(usize, u64, bool)>,
     stereo_eyes_cache: Option<(
         rc3d_scene::node_data::StereoMode,
         Vec<rc3d_render::viewport::QuadViewEye>,
@@ -181,6 +188,7 @@ impl Engine {
             panel_overlay_key_hook: None,
             panel_overlay_mouse_hook: None,
             hidden_nodes: HashSet::new(),
+            camera_relative_lights: Vec::new(),
             visual_styles: VisualStyleLibrary::builtin(),
             gizmo: Gizmo::new(),
             overlay_line_batches: Vec::new(),
@@ -209,6 +217,7 @@ impl Engine {
             last_traversal_xray: false,
             last_traversal_collector_cache_rev: u64::MAX,
             stereo_eyes_key: (0, u64::MAX, 0, 0),
+            camera_node_cache: None,
             stereo_eyes_cache: None,
             last_lod_camera_pos: Vec3::new(f32::NAN, f32::NAN, f32::NAN),
             last_gizmo_sync_key: (0, u64::MAX),
@@ -223,6 +232,14 @@ impl Engine {
 
     pub fn visual_styles_mut(&mut self) -> &mut VisualStyleLibrary {
         &mut self.visual_styles
+    }
+
+    /// Align a directional light node with the active camera view each frame.
+    /// The node's `direction` is refreshed to the camera travel direction.
+    pub fn attach_camera_headlight(&mut self, node: NodeId) {
+        if !self.camera_relative_lights.contains(&node) {
+            self.camera_relative_lights.push(node);
+        }
     }
 
     /// Apply a catalog style to a Separator (or any node). Returns false if unknown.
@@ -339,6 +356,7 @@ impl Engine {
     /// existing graph, use [`import`](Self::import) instead.
     pub fn load_scene(&mut self, graph: SceneGraph) {
         self.world.graph = graph;
+        self.camera_node_cache = None;
         self.geometry_refinement.clear();
         self.refinement_bridge = None;
         crate::import::resolve_file_nodes(&mut self.world.graph);

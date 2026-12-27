@@ -16,6 +16,7 @@ struct LineVertexExpandedInput {
     @location(0) position: vec3<f32>,
     @location(1) partner: vec3<f32>,
     @location(2) side: f32,
+    @location(3) end: f32,
 }
 
 struct LineExpandedOutput {
@@ -44,7 +45,10 @@ fn vs_line_expanded(in: LineVertexExpandedInput) -> LineExpandedOutput {
     let delta_px = (p1_ndc - p0_ndc) * 0.5 * viewport_px;
     let len_sq = max(dot(delta_px, delta_px), 1e-12);
     let dir_px = delta_px / sqrt(len_sq);
-    let normal_px = vec2<f32>(-dir_px.y, dir_px.x);
+    // The partner endpoint is reversed for vertices placed at the segment end,
+    // so flip the normal there to keep both quad edges on consistent sides.
+    let dir_sign = select(1.0, -1.0, in.end > 0.5);
+    let normal_px = vec2<f32>(-dir_px.y, dir_px.x) * dir_sign;
 
     let half_width = u.line_params.x;
     let aa_radius = u.line_params.y;
@@ -67,6 +71,10 @@ fn fs_line_aa(in: LineExpandedOutput) -> @location(0) vec4<f32> {
     let total = half_width + aa_radius;
 
     let dist = abs(in.side) * total;
-    let alpha = 1.0 - smoothstep(half_width, total, dist);
+    let coverage = 1.0 - smoothstep(half_width, total, dist);
+    // Cap the peak opacity slightly below 1 so thin lines keep a soft dark-gray
+    // core and overlapping AA quads at shared segment endpoints do not stack
+    // into heavy black knots.
+    let alpha = clamp(coverage * 0.88, 0.0, 1.0);
     return vec4<f32>(u.color.rgb, u.color.a * alpha);
 }

@@ -63,6 +63,7 @@
   "grid.size": "Size",
   "grid.origin": "Origin",
   "grid.rotation": "Rotation",
+  "grid.fill_viewport": "Fill viewport",
   "grid.radius": "Radius",
   "grid.radius_step": "Radius step",
   "grid.divisions": "Divisions",

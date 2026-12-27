@@ -5,7 +5,8 @@
 //! origin/step/size/rotation and base/tenth colors.
 
 use crate::vertex::LineVertex;
-use glam::Vec3;
+use glam::{Mat4, Vec3, Vec4};
+use rc3d_core::aabb::Aabb;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -75,6 +76,14 @@ pub struct GridSettings {
     pub circular_rotation_deg: f32,
     pub color_base: [f32; 4],
     pub color_tenth: [f32; 4],
+    /// Optional override for the first in-plane axis color.
+    pub axis_u_color: Option<[f32; 4]>,
+    /// Optional override for the second in-plane axis color.
+    pub axis_v_color: Option<[f32; 4]>,
+    /// Fit rectangular grid origin/extent/step to the loaded scene bounds.
+    pub auto_fit: bool,
+    /// Expand the rectangular grid to cover the visible work-plane footprint.
+    pub fill_viewport: bool,
 }
 
 impl Default for GridSettings {
@@ -95,8 +104,239 @@ impl Default for GridSettings {
             circular_rotation_deg: 0.0,
             color_base: [0.42, 0.42, 0.42, 0.6],
             color_tenth: [0.26, 0.26, 0.26, 0.30],
+            axis_u_color: None,
+            axis_v_color: None,
+            auto_fit: false,
+            fill_viewport: false,
         }
     }
+}
+
+fn finite_bounds(bounds: &Aabb) -> bool {
+    let (min, max) = (bounds.min, bounds.max);
+    min.is_finite()
+        && max.is_finite()
+        && min.x <= max.x
+        && min.y <= max.y
+        && min.z <= max.z
+}
+
+fn bounds_reach(bounds: &Aabb) -> f32 {
+    let (min, max) = (bounds.min, bounds.max);
+    min.x
+        .abs()
+        .max(max.x.abs())
+        .max(min.y.abs())
+        .max(max.y.abs())
+        .max(min.z.abs())
+        .max(max.z.abs())
+}
+
+fn nice_grid_step(raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.1;
+    }
+    let exp = raw.log10().floor();
+    let base = 10f32.powf(exp);
+    let frac = raw / base;
+    let mult = if frac < 1.5 {
+        1.0
+    } else if frac < 3.5 {
+        2.0
+    } else if frac < 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    mult * base
+}
+
+/// Resolve grid settings for rendering. With `auto_fit` and valid scene
+/// bounds, a rectangular grid is centered on the bounds' in-plane projection
+/// and sized/stepped so it stays visible around the model at any CAD scale.
+pub fn effective_grid_settings(base: &GridSettings, bounds: Option<&Aabb>) -> GridSettings {
+    let mut out = base.clone();
+    if !base.auto_fit || base.kind != GridKind::Rectangular {
+        return out;
+    }
+    let Some(bounds) = bounds.filter(|b| finite_bounds(b)) else {
+        return out;
+    };
+    let (u, v, _, _) = base.plane.basis();
+    let (min, max) = (bounds.min, bounds.max);
+    let mut u_min = f32::MAX;
+    let mut u_max = f32::MIN;
+    let mut v_min = f32::MAX;
+    let mut v_max = f32::MIN;
+    for ix in 0..2 {
+        let x = if ix == 0 { min.x } else { max.x };
+        for iy in 0..2 {
+            let y = if iy == 0 { min.y } else { max.y };
+            for iz in 0..2 {
+                let z = if iz == 0 { min.z } else { max.z };
+                let p = Vec3::new(x, y, z);
+                let pu = p.dot(u);
+                let pv = p.dot(v);
+                u_min = u_min.min(pu);
+                u_max = u_max.max(pu);
+                v_min = v_min.min(pv);
+                v_max = v_max.max(pv);
+            }
+        }
+    }
+    let span_u = (u_max - u_min).max(1.0e-4);
+    let span_v = (v_max - v_min).max(1.0e-4);
+    let major = span_u.max(span_v);
+    out.rect_origin = [(u_min + u_max) * 0.5, (v_min + v_max) * 0.5];
+    out.rect_size = [
+        (span_u * 1.2).max(major * 0.25),
+        (span_v * 1.2).max(major * 0.25),
+    ];
+    let step = nice_grid_step(major * 1.2 / 20.0);
+    out.rect_step = [step, step];
+    out.rect_rotation_deg = 0.0;
+    out
+}
+
+const FILL_VIEWPORT_MARGIN: f32 = 1.2;
+const FILL_VIEWPORT_MAX_HALF_LINES: f32 = 512.0;
+const FILL_VIEWPORT_SAMPLES: [f32; 5] = [-1.0, -0.5, 0.0, 0.5, 1.0];
+
+/// Intersect the view frustum with the work plane and return the in-plane
+/// bounding box `[min_u, min_v], [max_u, max_v]` of the visible footprint.
+fn view_plane_footprint(
+    plane: GridPlane,
+    vp: Mat4,
+    depth_reversed_z: bool,
+) -> Option<([f32; 2], [f32; 2])> {
+    if !vp.is_finite() {
+        return None;
+    }
+    let inv = vp.inverse();
+    if !inv.is_finite() {
+        return None;
+    }
+    let (u, v, _, _) = plane.basis();
+    let normal = u.cross(v).normalize_or_zero();
+    if normal.length_squared() < 0.5 {
+        return None;
+    }
+    let (near_z, far_z) = if depth_reversed_z { (1.0, 0.0) } else { (0.0, 1.0) };
+    let unproject = |nx: f32, ny: f32, nz: f32| -> Option<Vec3> {
+        let world = inv * Vec4::new(nx, ny, nz, 1.0);
+        if !world.is_finite() || world.w.abs() < 1.0e-7 {
+            return None;
+        }
+        let point = world.truncate() / world.w;
+        point.is_finite().then_some(point)
+    };
+    let mut min_u = f32::INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut found = false;
+    for &ny in &FILL_VIEWPORT_SAMPLES {
+        for &nx in &FILL_VIEWPORT_SAMPLES {
+            let Some(near) = unproject(nx, ny, near_z) else {
+                continue;
+            };
+            let Some(far) = unproject(nx, ny, far_z) else {
+                continue;
+            };
+            let dir = far - near;
+            let denom = normal.dot(dir);
+            if denom.abs() < 1.0e-7 {
+                continue;
+            }
+            let t = -normal.dot(near) / denom;
+            if !(0.0..=1.0).contains(&t) {
+                continue;
+            }
+            let hit = near + dir * t;
+            let pu = hit.dot(u);
+            let pv = hit.dot(v);
+            if !pu.is_finite() || !pv.is_finite() {
+                continue;
+            }
+            min_u = min_u.min(pu);
+            max_u = max_u.max(pu);
+            min_v = min_v.min(pv);
+            max_v = max_v.max(pv);
+            found = true;
+        }
+    }
+    found.then_some(([min_u, min_v], [max_u, max_v]))
+}
+
+/// Resolve grid settings for the current view. When `fill_viewport` is set,
+/// the rectangular grid expands to cover the visible work-plane footprint and
+/// coarsens its step in decades if the requested line count exceeds budget.
+pub fn effective_grid_settings_for_view(
+    base: &GridSettings,
+    bounds: Option<&Aabb>,
+    vp: Mat4,
+    depth_reversed_z: bool,
+) -> GridSettings {
+    let mut out = effective_grid_settings(base, bounds);
+    if !out.fill_viewport || out.kind != GridKind::Rectangular {
+        return out;
+    }
+    let Some((mut min_uv, mut max_uv)) =
+        view_plane_footprint(out.plane, vp, depth_reversed_z)
+    else {
+        return out;
+    };
+    let existing_min = [
+        out.rect_origin[0] - out.rect_size[0] * 0.5,
+        out.rect_origin[1] - out.rect_size[1] * 0.5,
+    ];
+    let existing_max = [
+        out.rect_origin[0] + out.rect_size[0] * 0.5,
+        out.rect_origin[1] + out.rect_size[1] * 0.5,
+    ];
+    for axis in 0..2 {
+        min_uv[axis] = min_uv[axis].min(existing_min[axis]);
+        max_uv[axis] = max_uv[axis].max(existing_max[axis]);
+    }
+    let span_u = (max_uv[0] - min_uv[0]).max(1.0e-4);
+    let span_v = (max_uv[1] - min_uv[1]).max(1.0e-4);
+    let center_u = (min_uv[0] + max_uv[0]) * 0.5;
+    let center_v = (min_uv[1] + max_uv[1]) * 0.5;
+    let size_u = span_u * FILL_VIEWPORT_MARGIN;
+    let size_v = span_v * FILL_VIEWPORT_MARGIN;
+    let half_extent = size_u.max(size_v) * 0.5;
+    let mut step = out
+        .rect_step[0]
+        .abs()
+        .max(out.rect_step[1].abs())
+        .max(1.0e-4);
+    while half_extent / step > FILL_VIEWPORT_MAX_HALF_LINES {
+        step *= 10.0;
+    }
+    out.rect_origin = [center_u, center_v];
+    out.rect_step = [step, step];
+    out.rect_size = [size_u, size_v];
+    out.rect_rotation_deg = 0.0;
+    out
+}
+
+/// Resolve the world-space origin trihedron axis length. With `auto_fit` the
+/// trihedron grows with the loaded scene bounds but never shrinks below the
+/// configured base size.
+pub fn effective_origin_trihedron_size(
+    base: f32,
+    auto_fit: bool,
+    bounds: Option<&Aabb>,
+) -> f32 {
+    let base = base.max(1.0e-3);
+    if !auto_fit {
+        return base;
+    }
+    let Some(bounds) = bounds.filter(|b| finite_bounds(b)) else {
+        return base;
+    };
+    let reach = bounds_reach(bounds);
+    base.max((reach * 0.12).max(1.0e-3))
 }
 
 pub struct GridGeometry {
@@ -130,7 +370,9 @@ fn is_major(index: i32, major_every: u32) -> bool {
 
 /// Build the grid line/point geometry in world space for the current settings.
 pub fn build_grid_lines(s: &GridSettings) -> GridGeometry {
-    let (u, v, axis_u_color, axis_v_color) = s.plane.basis();
+    let (u, v, default_u_color, default_v_color) = s.plane.basis();
+    let axis_u_color = s.axis_u_color.unwrap_or(default_u_color);
+    let axis_v_color = s.axis_v_color.unwrap_or(default_v_color);
     let mut base = Vec::new();
     let mut tenth = Vec::new();
     let mut axis_u = Vec::new();
@@ -302,28 +544,41 @@ pub fn build_grid_lines(s: &GridSettings) -> GridGeometry {
 
 /// Three colored world-origin axes (X red, Y green, Z blue).
 pub fn origin_trihedron_lines(size: f32) -> [(Vec<LineVertex>, [f32; 4]); 3] {
+    origin_trihedron_lines_with(
+        size,
+        &[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    )
+}
+
+/// Three colored origin axes along caller-provided directions (CAD axis mapping).
+pub fn origin_trihedron_lines_with(
+    size: f32,
+    axes: &[[f32; 3]; 3],
+) -> [(Vec<LineVertex>, [f32; 4]); 3] {
     let s = size.abs().max(1e-4);
-    [
-        (
+    let colors = [
+        [0.92, 0.22, 0.20, 1.0],
+        [0.24, 0.76, 0.30, 1.0],
+        [0.24, 0.38, 0.95, 1.0],
+    ];
+    let mut out: [(Vec<LineVertex>, [f32; 4]); 3] =
+        std::array::from_fn(|_| (Vec::new(), [0.0; 4]));
+    for (index, axis) in axes.iter().enumerate() {
+        let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let (x, y, z) = if len > 1e-8 {
+            (axis[0] / len, axis[1] / len, axis[2] / len)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        out[index] = (
             vec![
                 LineVertex { position: [0.0, 0.0, 0.0] },
-                LineVertex { position: [s, 0.0, 0.0] },
+                LineVertex {
+                    position: [x * s, y * s, z * s],
+                },
             ],
-            [0.92, 0.22, 0.20, 1.0],
-        ),
-        (
-            vec![
-                LineVertex { position: [0.0, 0.0, 0.0] },
-                LineVertex { position: [0.0, s, 0.0] },
-            ],
-            [0.24, 0.76, 0.30, 1.0],
-        ),
-        (
-            vec![
-                LineVertex { position: [0.0, 0.0, 0.0] },
-                LineVertex { position: [0.0, 0.0, s] },
-            ],
-            [0.24, 0.38, 0.95, 1.0],
-        ),
-    ]
+            colors[index],
+        );
+    }
+    out
 }
