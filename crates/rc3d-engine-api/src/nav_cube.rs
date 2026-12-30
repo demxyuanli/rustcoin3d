@@ -30,16 +30,21 @@ pub const NAV_CUBE_ORBIT_SCALE: f32 = 0.012;
 /// Orthographic half-extent of the nav cube overlay world.
 pub const NAV_CUBE_ORTHO_HALF: f32 = 1.55;
 
-const CHAMFER: f32 = 0.45;
+/// Chamfer width as a fraction of the cube half extent. Kept narrow so the
+/// bevel strips read as borders instead of competing with the main faces.
+const CHAMFER: f32 = 0.32;
+/// Half extent of the six main faces; each face spans `FACE_SPAN`.
+const FACE_HALF: f32 = 1.0 - CHAMFER;
+const FACE_SPAN: f32 = FACE_HALF * 2.0;
 /// Projected half extent matching `ortho_half` (see `NAV_CUBE_ORTHO_HALF`).
 const HALF_FRACTION: f32 = 0.5 / NAV_CUBE_ORTHO_HALF;
 const LABEL_COLOR: [f32; 4] = [0.015, 0.02, 0.03, 1.0];
 /// Small bias above the face plane so labels win depth tests without floating.
 const LABEL_FACE_OFFSET: f32 = 0.003;
-/// Surface-locked label height in world units (the main face spans 1.1).
-const LABEL_WORLD_HEIGHT: f32 = 0.62;
-/// Maximum painted label width in world units, kept inside the 1.1 face.
-const LABEL_WORLD_MAX_WIDTH: f32 = 0.92;
+/// Surface-locked label height in world units, proportional to the main face.
+const LABEL_WORLD_HEIGHT: f32 = FACE_SPAN * 0.42;
+/// Maximum painted label width in world units, kept inside the main face.
+const LABEL_WORLD_MAX_WIDTH: f32 = FACE_SPAN * 0.72;
 
 fn label_world_height(label: &str) -> f32 {
     // Conservative per-character aspect bound so multi-character labels stay
@@ -145,7 +150,7 @@ fn faces() -> &'static [NavFace] {
 }
 
 fn build_faces() -> Vec<NavFace> {
-    let t = 1.0 - CHAMFER;
+    let t = FACE_HALF;
     let mut out = Vec::with_capacity(26);
 
     let face_spec = [

@@ -7,9 +7,9 @@
 
 use rc3d_core::fidelity::GeometryFidelity;
 use rc3d_core::geometry_spec::{GeometryPart, GeometrySpec, GeometrySpecKey};
-use rc3d_core::math::Vec3;
 use rc3d_core::Aabb;
 use lru::LruCache;
+use rayon::prelude::*;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -59,22 +59,76 @@ pub fn decode_geometry_spec(spec: &GeometrySpec) -> DecodedGeometrySpec {
         log::warn!("rejecting invalid GeometrySpec {}: {}", spec.spec_id, err);
         return DecodedGeometrySpec::empty(spec.fidelity);
     }
-    let vertices: Vec<Vertex> = spec
-        .vertices
-        .iter()
-        .enumerate()
-        .map(|(i, v)| Vertex {
-            position: v.position,
-            normal: v.normal,
-            texcoord: v.texcoord,
-            tangent: v.tangent,
-            color: spec
-                .nodal_colors
-                .get(i)
-                .copied()
-                .unwrap_or([1.0; 4]),
-        })
-        .collect();
+    let has_colors = spec.nodal_colors.len() == spec.vertices.len();
+    let (indices_vec, flip_normals) = canonicalize_orientation(spec);
+    let tri_count = indices_vec.len() / 3;
+    let ((vertices, (edge_feature, edge_full)), meshlet_data) = rayon::join(
+        || {
+            rayon::join(
+                || {
+                    spec.vertices
+                        .par_iter()
+                        .enumerate()
+                        .map(|(i, v)| Vertex {
+                            position: v.position,
+                            normal: if flip_normals {
+                                [-v.normal[0], -v.normal[1], -v.normal[2]]
+                            } else {
+                                v.normal
+                            },
+                            texcoord: v.texcoord,
+                            tangent: v.tangent,
+                            color: if has_colors {
+                                spec.nodal_colors[i]
+                            } else {
+                                [1.0; 4]
+                            },
+                        })
+                        .collect::<Vec<Vertex>>()
+                },
+                || {
+                    let edge_feature = Arc::new(spec.feature_edges());
+                    let edge_full =
+                        if spec.has_edge_set(rc3d_core::geometry_spec::EdgeSetKind::Wireframe) {
+                            Arc::new(spec.wire_edges())
+                        } else {
+                            Arc::clone(&edge_feature)
+                        };
+                    (edge_feature, edge_full)
+                },
+            )
+        },
+        || {
+            if tri_count > crate::shape_cache::MESHLET_TRIANGLE_THRESHOLD {
+                let positions: Vec<[f32; 3]> = spec.vertices.par_iter().map(|v| v.position).collect();
+                let normals: Vec<[f32; 3]> = spec
+                    .vertices
+                    .par_iter()
+                    .map(|v| {
+                        if flip_normals {
+                            [-v.normal[0], -v.normal[1], -v.normal[2]]
+                        } else {
+                            v.normal
+                        }
+                    })
+                    .collect();
+                let texcoords: Vec<[f32; 2]> =
+                    spec.vertices.par_iter().map(|v| v.texcoord).collect();
+                let tangents: Vec<[f32; 4]> = spec.vertices.par_iter().map(|v| v.tangent).collect();
+                let md = rc3d_mesh::build_meshlets_from_arrays_with_colors(
+                    &positions,
+                    &normals,
+                    &texcoords,
+                    &tangents,
+                    has_colors.then_some(spec.nodal_colors.as_slice()),
+                    &indices_vec,
+                );
+                Some(Arc::new(md))
+            } else {
+                None
+            }
+        },
+    );
     let parts = if spec.parts.is_empty() {
         vec![GeometryPart {
             index_start: 0,
@@ -85,39 +139,104 @@ pub fn decode_geometry_spec(spec: &GeometrySpec) -> DecodedGeometrySpec {
     } else {
         spec.parts.clone()
     };
-    // Large documents get the same meshlet acceleration as the legacy mesh
-    // path so the spec path is feature-equivalent.
-    let tri_count = spec.indices.len() / 3;
-    let meshlet_data = if tri_count > crate::shape_cache::MESHLET_TRIANGLE_THRESHOLD {
-        let positions: Vec<Vec3> = vertices
-            .iter()
-            .map(|v| Vec3::from_array(v.position))
-            .collect();
-        let normals: Vec<Vec3> = vertices.iter().map(|v| Vec3::from_array(v.normal)).collect();
-        let texcoords: Vec<[f32; 2]> = vertices.iter().map(|v| v.texcoord).collect();
-        let tangents: Vec<[f32; 4]> = vertices.iter().map(|v| v.tangent).collect();
-        let md = rc3d_mesh::build_meshlets_from_mesh(
-            &positions,
-            &normals,
-            &texcoords,
-            &tangents,
-            &spec.indices,
-        );
-        Some(Arc::new(md))
-    } else {
-        None
-    };
     DecodedGeometrySpec {
         vertices: Arc::new(vertices),
-        indices: Arc::new(spec.indices.clone()),
-        edge_feature: Arc::new(spec.feature_edges()),
-        edge_full: Arc::new(spec.wire_edges()),
+        indices: Arc::new(indices_vec),
+        edge_feature,
+        edge_full,
         edge_silhouette: Arc::new(spec.silhouette_edges()),
         local_aabb: spec.aabb(),
         fidelity: spec.fidelity,
         parts,
         meshlet_data,
     }
+}
+
+/// Make triangle winding agree with authored vertex normals, then orient closed
+/// meshes outward (positive signed volume).
+///
+/// Section-cap stencil counting and back-face passes rely on outward CCW
+/// winding (stencil increment/decrement assumes closed solids). Some producers
+/// (notably OCCT B-Rep tessellation) emit inward-facing winding and normals
+/// together; left alone, clipped solids produce inverted stencil counts and
+/// lighting shades them from the inside.
+///
+/// Returns `(indices, flip_normals)`. When `flip_normals` is true the caller
+/// must negate vertex normals so shading follows the outward winding.
+fn canonicalize_orientation(spec: &GeometrySpec) -> (Vec<u32>, bool) {
+    let mut indices = spec.indices.clone();
+    let verts = &spec.vertices;
+    if verts.is_empty() || indices.len() < 3 {
+        return (indices, false);
+    }
+    indices.par_chunks_mut(3).for_each(|tri| {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+            return;
+        }
+        let (v0, v1, v2) = (&verts[i0], &verts[i1], &verts[i2]);
+        let e1 = [
+            v1.position[0] - v0.position[0],
+            v1.position[1] - v0.position[1],
+            v1.position[2] - v0.position[2],
+        ];
+        let e2 = [
+            v2.position[0] - v0.position[0],
+            v2.position[1] - v0.position[1],
+            v2.position[2] - v0.position[2],
+        ];
+        let geo = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let n = [
+            v0.normal[0] + v1.normal[0] + v2.normal[0],
+            v0.normal[1] + v1.normal[1] + v2.normal[1],
+            v0.normal[2] + v1.normal[2] + v2.normal[2],
+        ];
+        let dot = geo[0] * n[0] + geo[1] * n[1] + geo[2] * n[2];
+        if dot < 0.0 {
+            tri.swap(1, 2);
+        }
+    });
+    let center = if spec.bounds.is_empty() {
+        [0.0; 3]
+    } else {
+        [
+            0.5 * (spec.bounds.min[0] as f64 + spec.bounds.max[0] as f64),
+            0.5 * (spec.bounds.min[1] as f64 + spec.bounds.max[1] as f64),
+            0.5 * (spec.bounds.min[2] as f64 + spec.bounds.max[2] as f64),
+        ]
+    };
+    let (volume, abs_volume) = indices
+        .par_chunks(3)
+        .map(|tri| {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+                return (0.0, 0.0);
+            }
+            let p = |i: usize| {
+                let q = verts[i].position;
+                [
+                    q[0] as f64 - center[0],
+                    q[1] as f64 - center[1],
+                    q[2] as f64 - center[2],
+                ]
+            };
+            let (a, b, c) = (p(i0), p(i1), p(i2));
+            let cx = b[1] * c[2] - b[2] * c[1];
+            let cy = b[2] * c[0] - b[0] * c[2];
+            let cz = b[0] * c[1] - b[1] * c[0];
+            let signed = a[0] * cx + a[1] * cy + a[2] * cz;
+            (signed, signed.abs())
+        })
+        .reduce(|| (0.0, 0.0), |x, y| (x.0 + y.0, x.1 + y.1));
+    let flip_normals = volume < 0.0 && volume.abs() > abs_volume * 1e-4;
+    if flip_normals {
+        indices.par_chunks_mut(3).for_each(|tri| tri.swap(1, 2));
+    }
+    (indices, flip_normals)
 }
 
 /// Bounded cache of decoded geometry documents.
@@ -195,5 +314,11 @@ impl GeometrySpecCache {
         let decoded = Arc::new(decode_geometry_spec(spec));
         self.cache.put(key, Arc::clone(&decoded));
         (key, decoded)
+    }
+
+    /// Insert a decoded document produced ahead of time (e.g. by a loader
+    /// worker thread) so the first traversal hits the cache immediately.
+    pub fn insert_decoded(&mut self, key: GeometrySpecKey, decoded: Arc<DecodedGeometrySpec>) {
+        self.cache.put(key, decoded);
     }
 }

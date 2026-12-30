@@ -15,12 +15,14 @@ use std::path::Path;
 use std::time::Instant;
 
 use occt_core::bnd::BndBox;
+use occt_core::gp::{GpTrsf, GpXyz, TrsfForm};
+use occt_core::toploc::TopLocLocation;
 use occt_exchange::brep_exchange::prs3d_get_deflection;
-use occt_exchange::step::read_step_file;
+use occt_exchange::step::read_step_file_with_progress;
 use occt_exchange::xcaf_prs::XcafPrsStyle;
-use occt_topo::abs::ShapeType;
+use occt_topo::abs::{Orientation, ShapeType};
 use occt_topo::mesh::{compute_vertex_normals, ShapeMesh};
-use occt_topo::shape::Edge;
+use occt_topo::shape::{Edge, Face};
 use occt_topo::shape_mesh::tessellate_shape_with_angle;
 use occt_topo::tgeometry::GeometryRegistry;
 use occt_topo::topexp::Explorer;
@@ -172,6 +174,11 @@ fn bnd_box_max_extent(b: BndBox) -> Option<f64> {
 /// Resolve a deflection mode against a whole model without materialising the
 /// temporary compound (`model.as_compound()`), which would repeat the full
 /// bounding-box traversal serially.
+///
+/// Mayo runs `computeBRepMesh` on the top-level free shape labels returned by
+/// `diffTopLevelFreeShapes`; for an assembly with a single root product that
+/// resolves the Prs3d heuristic against the whole assembly extent, matching
+/// this model-level resolution.
 fn resolve_model_step_deflection(
     mode: StepDeflection,
     model: &BRepModel,
@@ -332,10 +339,25 @@ impl ConvertedShape {
 /// Read a STEP file into the dogs model while keeping every `TopoShape` and
 /// its XCAF style data available to the caller.
 pub fn parse_step_model(path: &Path) -> Result<BRepModel, StepError> {
+    parse_step_model_with_progress(path, &|_, _| {})
+}
+
+fn parse_step_model_with_progress(
+    path: &Path,
+    progress: crate::ImportProgress<'_>,
+) -> Result<BRepModel, StepError> {
+    let prof = std::env::var_os("RC3D_PROF").is_some();
+    let t0 = Instant::now();
     let path_text = path
         .to_str()
         .ok_or_else(|| StepError::InvalidPath(path.display().to_string()))?;
-    let model = read_step_file(path_text).map_err(StepError::Kernel)?;
+    let model = read_step_file_with_progress(path_text, &|fraction, stage| {
+        progress(0.02 + 0.33 * fraction.clamp(0.0, 1.0), stage);
+    })
+    .map_err(StepError::Kernel)?;
+    if prof {
+        eprintln!("[PROF][io] read_step_file_with_progress: {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
     if model.shapes.is_empty() {
         return Err(StepError::Empty);
     }
@@ -352,7 +374,240 @@ pub fn parse_step_file_with_options(
     path: &Path,
     options: StepImportOptions,
 ) -> Result<SceneGraph, StepError> {
-    Ok(parse_step_file_parts(path, &options)?.0)
+    parse_step_file_with_options_and_progress(path, options, &|_, _| {})
+}
+
+pub fn parse_step_file_with_options_and_progress(
+    path: &Path,
+    options: StepImportOptions,
+    progress: crate::ImportProgress<'_>,
+) -> Result<SceneGraph, StepError> {
+    Ok(parse_step_file_parts(path, &options, progress)?.0)
+}
+
+/// Identity of one tessellation group: occurrences sharing an underlying
+/// TShape, orientation and resolved appearance produce an identical local mesh.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapeInstanceKey {
+    shape_id: u64,
+    orientation: u8,
+    style: Vec<u32>,
+}
+
+struct ShapeGroup {
+    first_index: usize,
+    indices: Vec<usize>,
+}
+
+fn orientation_tag(orientation: Orientation) -> u8 {
+    match orientation {
+        Orientation::Forward => 0,
+        Orientation::Reversed => 1,
+        Orientation::Internal => 2,
+        Orientation::External => 3,
+    }
+}
+
+fn material_signature(material: &MaterialNode) -> [u32; 6] {
+    [
+        material.base_color.x.to_bits(),
+        material.base_color.y.to_bits(),
+        material.base_color.z.to_bits(),
+        material.opacity.to_bits(),
+        material.metallic.to_bits(),
+        material.roughness.to_bits(),
+    ]
+}
+
+fn occurrence_style_signature(
+    model: &BRepModel,
+    model_shape: &ModelShape,
+    options: &StepImportOptions,
+) -> Vec<u32> {
+    let (node_style, face_styles) = resolve_styles(Some((model, model_shape)), options);
+    let node_material = material_from_style(&node_style, options);
+    let mut out = Vec::with_capacity(7 + face_styles.len() * 8);
+    out.push(0x5354_594C);
+    out.extend_from_slice(&material_signature(&node_material));
+    let mut entries: Vec<(usize, [u32; 6])> = face_styles
+        .iter()
+        .map(|(&key, style)| (key, material_signature(&material_from_style(style, options))))
+        .collect();
+    entries.sort_unstable_by_key(|entry| entry.0);
+    for (key, material) in entries {
+        out.push(key as u32);
+        out.push((key >> 32) as u32);
+        out.extend_from_slice(&material);
+    }
+    out
+}
+
+fn shape_instance_key(
+    model: &BRepModel,
+    model_shape: &ModelShape,
+    options: &StepImportOptions,
+) -> Option<ShapeInstanceKey> {
+    let shape_id = model_shape.shape.shape_id();
+    if shape_id == 0 {
+        return None;
+    }
+    Some(ShapeInstanceKey {
+        shape_id,
+        orientation: orientation_tag(model_shape.shape.orientation()),
+        style: occurrence_style_signature(model, model_shape, options),
+    })
+}
+
+fn shape_solid_ids(shape: &TopoShape) -> Vec<u64> {
+    let mut ids = Vec::new();
+    let mut stack = vec![shape.clone()];
+    while let Some(s) = stack.pop() {
+        if s.is_solid() {
+            ids.push(s.shape_id());
+        } else if s.is_compound() || s.is_compsolid() {
+            stack.extend(occt_topo::cumulated_children(&s));
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Detect top-level compound shapes that only repeat solid bodies already
+/// carried by other model shapes (e.g. a STEP assembly root whose children are
+/// also emitted individually). Tessellating the duplicate compound would
+/// double-render the whole assembly at a coarser deflection and corrupt section
+/// capping, so those compounds are skipped.
+fn redundant_step_shapes(model: &BRepModel) -> Vec<bool> {
+    let solid_sets: Vec<Vec<u64>> = model
+        .shapes
+        .iter()
+        .map(|ms| shape_solid_ids(&ms.shape))
+        .collect();
+    let mut redundant = vec![false; model.shapes.len()];
+    for i in 0..model.shapes.len() {
+        let shape = &model.shapes[i].shape;
+        if !(shape.is_compound() || shape.is_compsolid()) || solid_sets[i].is_empty() {
+            continue;
+        }
+        let own_len = solid_sets[i].len();
+        let covered = solid_sets[i].iter().all(|sid| {
+            (0..solid_sets.len()).any(|j| {
+                j != i
+                    && solid_sets[j].binary_search(sid).is_ok()
+                    && (solid_sets[j].len() < own_len
+                        || (solid_sets[j].len() == own_len && j < i))
+            })
+        });
+        if covered {
+            redundant[i] = true;
+        }
+    }
+    if std::env::var_os("RC3D_STEPDEDUP").is_some() {
+        for (i, ms) in model.shapes.iter().enumerate() {
+            eprintln!(
+                "[STEPDEDUP] i={} name=<{}> type={:?} solids={} redundant={}",
+                i,
+                ms.name,
+                ms.shape.shape_type(),
+                solid_sets[i].len(),
+                redundant[i]
+            );
+        }
+    }
+    redundant
+}
+
+fn build_shape_groups(model: &BRepModel, options: &StepImportOptions) -> Vec<ShapeGroup> {
+    let mut groups: Vec<ShapeGroup> = Vec::new();
+    let mut lookup: HashMap<ShapeInstanceKey, usize> = HashMap::new();
+    for (shape_index, model_shape) in model.shapes.iter().enumerate() {
+        let Some(key) = shape_instance_key(model, model_shape, options) else {
+            groups.push(ShapeGroup {
+                first_index: shape_index,
+                indices: vec![shape_index],
+            });
+            continue;
+        };
+        if let Some(&group_index) = lookup.get(&key) {
+            groups[group_index].indices.push(shape_index);
+            continue;
+        }
+        let group_index = groups.len();
+        groups.push(ShapeGroup {
+            first_index: shape_index,
+            indices: vec![shape_index],
+        });
+        lookup.insert(key, group_index);
+    }
+    groups
+}
+
+/// Delta transform mapping a cached world-space mesh to an occurrence's world
+/// space: `Some(None)` means no transform is needed, `Some(Some(trsf))` is a
+/// proper rigid motion, `None` means the placement is scaled or mirrored and
+/// the occurrence must be converted independently.
+fn proper_rigid_delta(
+    cached: &TopLocLocation,
+    current: &TopLocLocation,
+) -> Option<Option<GpTrsf>> {
+    if cached.is_equal(current) {
+        return Some(None);
+    }
+    let inverse = cached.transformation().inverted().ok()?;
+    let delta = current.transformation().multiplied(&inverse);
+    if delta.form() == TrsfForm::Identity {
+        return Some(None);
+    }
+    if (delta.scale - 1.0).abs() > 1e-9 {
+        return None;
+    }
+    let m = delta.h_vectorial_part().m;
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if det <= 0.0 || (det - 1.0).abs() > 1e-6 {
+        return None;
+    }
+    Some(Some(delta))
+}
+
+fn transform_render_point(trsf: &GpTrsf, p: [f32; 3]) -> [f32; 3] {
+    let mut xyz = GpXyz::new(p[0] as f64, -p[2] as f64, p[1] as f64);
+    trsf.transforms_xyz(&mut xyz);
+    [xyz.x as f32, xyz.z as f32, -(xyz.y as f32)]
+}
+
+fn transform_render_direction(trsf: &GpTrsf, d: [f32; 3]) -> [f32; 3] {
+    let mut xyz = GpXyz::new(d[0] as f64, -d[2] as f64, d[1] as f64);
+    trsf.transforms_xyz_dir(&mut xyz);
+    let out = [xyz.x, xyz.z, -xyz.y];
+    let len = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2]).sqrt();
+    if len > 1e-12 {
+        [(out[0] / len) as f32, (out[1] / len) as f32, (out[2] / len) as f32]
+    } else {
+        d
+    }
+}
+
+fn apply_rigid_delta(converted: &mut ConvertedShape, delta: &GpTrsf) {
+    let spec = &mut converted.spec;
+    for vertex in &mut spec.vertices {
+        vertex.position = transform_render_point(delta, vertex.position);
+        vertex.normal = transform_render_direction(delta, vertex.normal);
+        let tangent = transform_render_direction(
+            delta,
+            [vertex.tangent[0], vertex.tangent[1], vertex.tangent[2]],
+        );
+        vertex.tangent[0] = tangent[0];
+        vertex.tangent[1] = tangent[1];
+        vertex.tangent[2] = tangent[2];
+    }
+    for set in &mut spec.edge_sets {
+        for position in &mut set.positions {
+            *position = transform_render_point(delta, *position);
+        }
+    }
 }
 
 /// Parse a STEP file and return both the initial scene graph and the parsed
@@ -361,15 +616,20 @@ pub fn parse_step_file_with_options(
 pub(crate) fn parse_step_file_parts(
     path: &Path,
     options: &StepImportOptions,
+    progress: crate::ImportProgress<'_>,
 ) -> Result<(SceneGraph, BRepModel), StepError> {
+    let prof = std::env::var_os("RC3D_PROF").is_some();
+    let t_all = Instant::now();
     options.validate()?;
-    let parse_start = Instant::now();
-    let model = parse_step_model(path)?;
-    let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
-
-    let deflection_start = Instant::now();
-    let deflection = resolve_model_step_deflection(options.deflection, &model)?;
-    let deflection_ms = deflection_start.elapsed().as_secs_f64() * 1000.0;
+    progress(0.02, "Parsing STEP");
+    let model = parse_step_model_with_progress(path, progress)?;
+    let t_parse = Instant::now();
+    progress(0.35, "Tessellating STEP");
+    let deflection_mode = options.deflection;
+    let deflection = resolve_model_step_deflection(deflection_mode, &model)?;
+    if prof {
+        eprintln!("[PROF][io] resolve_deflection: {:.1}ms", t_parse.elapsed().as_secs_f64() * 1000.0);
+    }
 
     let mut graph = SceneGraph::new();
     let root = graph.add_root(NodeData::Separator(SeparatorNode));
@@ -384,28 +644,171 @@ pub(crate) fn parse_step_file_parts(
     let mut duplicate_edge_count = 0usize;
     let mut missing_face_count = 0usize;
     let mut shape_count = 0usize;
-    let mut tess_ms = 0.0f64;
-    let mut wire_ms = 0.0f64;
-    let mut convert_ms = 0.0f64;
+    let shape_total = model.shapes.len().max(1);
+    let report_stride = (shape_total / 100).max(1);
+    let finished_shapes = std::sync::atomic::AtomicUsize::new(0);
 
-    // Each shape is tessellated and converted independently; the kernel keeps
-    // per-shape geometry behind its own locks, so distributing the shapes over
-    // the Rayon pool scales the B-Rep meshing and edge extraction across cores
-    // while preserving the original shape order in the scene graph.
-    let converted_shapes: Vec<Result<Option<ConvertedShape>, StepError>> = model
-        .shapes
+    // Assembly occurrences of one underlying TShape share a single local mesh:
+    // each unique key is tessellated and edge-extracted once on the Rayon pool
+    // and the remaining occurrences are rigidly transformed from the cached
+    // result instead of re-meshing identical B-Rep geometry.
+    let redundant_shapes = redundant_step_shapes(&model);
+    let mut shape_groups = build_shape_groups(&model, options);
+    shape_groups.retain(|group| !redundant_shapes[group.first_index]);
+    // Start the heaviest unique shapes first so their faces can be stolen by
+    // idle workers instead of leaving a long tail at the end of the pool.
+    let group_weights: Vec<usize> = shape_groups
+        .iter()
+        .map(|group| {
+            let shape = &model.shapes[group.first_index].shape;
+            let face_count = faces_of(shape).len();
+            let edge_count = map_shapes_and_ancestors(shape, ShapeType::Edge, ShapeType::Face).len();
+            face_count * 8 + edge_count
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..shape_groups.len()).collect();
+    order.sort_by(|&a, &b| group_weights[b].cmp(&group_weights[a]).then_with(|| a.cmp(&b)));
+    let mut sorted_groups: Vec<Option<ShapeGroup>> = shape_groups.drain(..).map(Some).collect();
+    shape_groups = order
+        .into_iter()
+        .map(|i| sorted_groups[i].take().expect("shape group permutation"))
+        .collect();
+    let t_mesh = Instant::now();
+    let prof_cpu_ns = std::sync::atomic::AtomicU64::new(0);
+    let unique_shapes: Vec<Result<Option<ConvertedShape>, StepError>> = shape_groups
         .par_iter()
-        .enumerate()
-        .map(|(shape_index, model_shape)| {
-            convert_model_shape_with_deflection(
+        .map(|group| {
+            let shape_index = group.first_index;
+            let model_shape = &model.shapes[shape_index];
+            let t_conv = Instant::now();
+            let result = convert_model_shape_with_deflection(
                 &model,
                 model_shape,
                 shape_index,
                 deflection,
                 options,
-            )
+            );
+            let conv_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
+            if prof {
+                prof_cpu_ns.fetch_add(t_conv.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                if conv_ms > 250.0 {
+                    eprintln!(
+                        "[PROF][io] slow_shape idx={} name=<{}> occurrences={} {:.1}ms",
+                        shape_index, model_shape.name, group.indices.len(), conv_ms
+                    );
+                }
+            }
+            let done = finished_shapes.fetch_add(group.indices.len(), std::sync::atomic::Ordering::Relaxed)
+                + group.indices.len();
+            if done >= shape_total || done % report_stride == 0 {
+                let fraction = 0.35 + 0.55 * (done.min(shape_total) as f32 / shape_total as f32);
+                progress(fraction, "Tessellating STEP");
+            }
+            result
         })
         .collect();
+    let mut converted_slots: Vec<Option<Result<Option<ConvertedShape>, StepError>>> =
+        (0..model.shapes.len())
+            .map(|i| {
+                if redundant_shapes[i] {
+                    Some(Ok(None))
+                } else {
+                    None
+                }
+            })
+            .collect();
+    let mut fallback_indices: Vec<usize> = Vec::new();
+    let copied_slots: Vec<(Vec<(usize, Result<Option<ConvertedShape>, StepError>)>, Vec<usize>)> =
+        shape_groups
+            .par_iter()
+            .zip(unique_shapes.par_iter())
+            .map(|(group, base_result)| {
+                let mut slots = Vec::with_capacity(group.indices.len().saturating_sub(1));
+                let mut fallback = Vec::new();
+                let cached_loc = model.shapes[group.first_index].shape.location();
+                for &shape_index in group.indices.iter() {
+                    if shape_index == group.first_index {
+                        continue;
+                    }
+                    let model_shape = &model.shapes[shape_index];
+                    let current_loc = model_shape.shape.location();
+                    match base_result {
+                        Ok(Some(base)) => match proper_rigid_delta(cached_loc, current_loc) {
+                            Some(delta) => {
+                                let mut copy = base.clone();
+                                if let Some(delta) = delta {
+                                    apply_rigid_delta(&mut copy, &delta);
+                                }
+                                copy.spec.spec_id =
+                                    step_shape_spec_id(&model_shape.shape, shape_index);
+                                copy.spec.bounds = copy.spec.compute_bounds();
+                                slots.push((shape_index, Ok(Some(copy))));
+                            }
+                            None => fallback.push(shape_index),
+                        },
+                        Ok(None) => slots.push((shape_index, Ok(None))),
+                        Err(err) => slots
+                            .push((shape_index, Err(StepError::Kernel(err.to_string())))),
+                    }
+                }
+                (slots, fallback)
+            })
+            .collect();
+    for ((group, base_result), (slots, fallback)) in shape_groups
+        .iter()
+        .zip(unique_shapes)
+        .zip(copied_slots)
+    {
+        for (shape_index, slot) in slots {
+            converted_slots[shape_index] = Some(slot);
+        }
+        fallback_indices.extend(fallback);
+        converted_slots[group.first_index] = Some(base_result);
+    }
+    if !fallback_indices.is_empty() {
+        let fallback_results: Vec<(usize, Result<Option<ConvertedShape>, StepError>)> =
+            fallback_indices
+                .par_iter()
+                .map(|&shape_index| {
+                    let model_shape = &model.shapes[shape_index];
+                    let result = convert_model_shape_with_deflection(
+                        &model,
+                        model_shape,
+                        shape_index,
+                        deflection,
+                        options,
+                    );
+                    (shape_index, result)
+                })
+                .collect();
+        for (shape_index, result) in fallback_results {
+            converted_slots[shape_index] = Some(result);
+        }
+    }
+    let converted_shapes: Vec<Result<Option<ConvertedShape>, StepError>> = converted_slots
+        .into_iter()
+        .enumerate()
+        .map(|(shape_index, slot)| {
+            slot.unwrap_or_else(|| {
+                Err(StepError::Kernel(format!(
+                    "STEP shape {shape_index} conversion result missing"
+                )))
+            })
+        })
+        .collect();
+    if prof {
+        let unique_count = shape_groups.len();
+        eprintln!(
+            "[PROF][io] tessellate+convert_shapes: {:.1}ms cpu_sum={:.1}ms unique={} total={} fallback={}",
+            t_mesh.elapsed().as_secs_f64() * 1000.0,
+            prof_cpu_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1_000_000.0,
+            unique_count,
+            model.shapes.len(),
+            fallback_indices.len()
+        );
+    }
+    progress(0.92, "Building scene");
+    let t_build = Instant::now();
 
     for ((shape_index, model_shape), converted) in
         model.shapes.iter().enumerate().zip(converted_shapes)
@@ -413,9 +816,6 @@ pub(crate) fn parse_step_file_parts(
         match converted {
             Ok(Some(converted)) => {
                 let stats = &converted.stats;
-                tess_ms += stats.tessellate_ms;
-                wire_ms += stats.wireframe_ms;
-                convert_ms += stats.convert_ms;
                 vertex_count += stats.vertices;
                 triangle_count += stats.triangles;
                 edge_count += stats.edges.unique_edges;
@@ -459,13 +859,17 @@ pub(crate) fn parse_step_file_parts(
     if triangle_count == 0 {
         return Err(StepError::Empty);
     }
-    log::info!(
-        "STEP loaded: shapes={shape_count} vertices={vertex_count} triangles={triangle_count} edges={edge_count} wire_segments={wire_segment_count} duplicate_edges={duplicate_edge_count} missing_faces={missing_face_count} deflection={deflection:.6}"
+    log::debug!(
+        "STEP loaded: shapes={shape_count} vertices={vertex_count} triangles={triangle_count} edges={edge_count} wire_segments={wire_segment_count} duplicate_edges={duplicate_edge_count} missing_faces={missing_face_count} deflection={deflection_mode:?}"
     );
-    log::info!(
-        "STEP timing: parse={parse_ms:.1}ms deflection={deflection_ms:.1}ms tessellate={tess_ms:.1}ms wireframe={wire_ms:.1}ms convert={convert_ms:.1}ms total={:.1}ms",
-        parse_start.elapsed().as_secs_f64() * 1000.0
-    );
+    progress(1.0, "Ready");
+    if prof {
+        eprintln!(
+            "[PROF][io] build_scene: {:.1}ms | total parse_step_file_parts: {:.1}ms",
+            t_build.elapsed().as_secs_f64() * 1000.0,
+            t_all.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     Ok((graph, model))
 }
 
@@ -491,12 +895,11 @@ pub fn convert_shape_to_geometry_spec(
 ) -> Result<Option<ConvertedShape>, StepError> {
     options.validate()?;
     let deflection = resolve_step_deflection(options.deflection, shape)?;
-    convert_shape_internal(
+    convert_shape_parts_internal(
         shape,
         "Shape",
         shape_index,
         deflection,
-        None,
         None,
         options,
     )
@@ -519,12 +922,11 @@ pub fn convert_shape_to_geometry_spec_with_styles(
         snapshot.validate()?;
     }
     let deflection = resolve_step_deflection(options.deflection, shape)?;
-    convert_shape_internal(
+    convert_shape_parts_internal(
         shape,
         "Shape",
         shape_index,
         deflection,
-        None,
         styles,
         options,
     )
@@ -558,15 +960,211 @@ pub fn convert_shape_with_deflection_and_styles(
     if let Some(snapshot) = styles {
         snapshot.validate()?;
     }
-    convert_shape_internal(
+    convert_shape_parts_internal(
         shape,
         "Shape",
         shape_index,
         deflection,
-        None,
         styles,
         options,
     )
+}
+
+/// Convert a bare `TopoShape` with a caller-resolved deflection and optional
+/// captured appearance, distributing compound children across the Rayon pool.
+///
+/// This matches [`parse_step_file_parts`](self) for shapes that cross a worker
+/// boundary as a single compound `TopoShape`: each leaf/composite child is
+/// tessellated and converted independently, face ids are offset into the
+/// compound's [`faces_of`] order and style slots are sliced per child.
+pub fn convert_shape_parts_with_styles(
+    shape: &TopoShape,
+    shape_index: usize,
+    deflection: f64,
+    options: &StepImportOptions,
+    styles: Option<&ShapeStyleSnapshot>,
+) -> Result<Option<ConvertedShape>, StepError> {
+    options.validate()?;
+    validate_positive("deflection", deflection)?;
+    if let Some(snapshot) = styles {
+        snapshot.validate()?;
+    }
+    convert_shape_parts_internal(
+        shape,
+        "Shape",
+        shape_index,
+        deflection,
+        styles,
+        options,
+    )
+}
+
+fn collect_convert_parts(shape: &TopoShape, out: &mut Vec<TopoShape>) {
+    if matches!(shape.shape_type(), ShapeType::Compound | ShapeType::CompSolid) {
+        let children = occt_topo::cumulated_children(shape);
+        if !children.is_empty() {
+            for child in children {
+                collect_convert_parts(&child, out);
+            }
+            return;
+        }
+    }
+    out.push(shape.clone());
+}
+
+fn convert_shape_parts_internal(
+    shape: &TopoShape,
+    shape_name: &str,
+    shape_index: usize,
+    deflection: f64,
+    styles: Option<&ShapeStyleSnapshot>,
+    options: &StepImportOptions,
+) -> Result<Option<ConvertedShape>, StepError> {
+    let mut parts: Vec<TopoShape> = Vec::new();
+    collect_convert_parts(shape, &mut parts);
+    if parts.len() <= 1 {
+        return convert_shape_internal(
+            shape,
+            shape_name,
+            shape_index,
+            deflection,
+            None,
+            styles,
+            options,
+        );
+    }
+    let total_faces = faces_of(shape).len();
+    let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(parts.len());
+    let mut accumulated = 0usize;
+    for part in &parts {
+        let count = faces_of(part).len();
+        offsets.push((accumulated, count));
+        accumulated += count;
+    }
+    // Only split when the flattened child faces reproduce the compound face
+    // order one-to-one; otherwise keep the canonical whole-shape path.
+    if accumulated != total_faces {
+        return convert_shape_internal(
+            shape,
+            shape_name,
+            shape_index,
+            deflection,
+            None,
+            styles,
+            options,
+        );
+    }
+    let snapshots: Vec<Option<ShapeStyleSnapshot>> = match styles {
+        Some(snapshot) => offsets
+            .iter()
+            .map(|&(offset, count)| {
+                Some(ShapeStyleSnapshot {
+                    materials: snapshot.materials.clone(),
+                    face_slots: snapshot
+                        .face_slots
+                        .get(offset..offset.saturating_add(count))
+                        .unwrap_or(&[])
+                        .to_vec(),
+                    default_slot: snapshot.default_slot,
+                })
+            })
+            .collect(),
+        None => vec![None; parts.len()],
+    };
+    let results: Vec<Result<Option<ConvertedShape>, StepError>> = parts
+        .par_iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let name = format!("{shape_name}[{index}]");
+            let snapshot = snapshots.get(index).and_then(|item| item.as_ref());
+            convert_shape_internal(
+                part,
+                &name,
+                index,
+                deflection,
+                None,
+                snapshot,
+                options,
+            )
+        })
+        .collect();
+
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut merged_parts = Vec::new();
+    let mut edge_positions = Vec::new();
+    let mut materials: Option<Vec<MaterialNode>> = None;
+    let mut stats = ShapeConversionStats {
+        deflection,
+        ..Default::default()
+    };
+    for (index, result) in results.into_iter().enumerate() {
+        let Some(child) = result? else {
+            continue;
+        };
+        let (face_offset, _) = offsets[index];
+        if materials.is_none() {
+            materials = Some(child.materials);
+        }
+        let vertex_offset = vertices.len() as u32;
+        let index_offset = indices.len() as u32;
+        vertices.extend(child.spec.vertices);
+        indices.extend(child.spec.indices.into_iter().map(|value| value + vertex_offset));
+        merged_parts.extend(child.spec.parts.into_iter().map(|mut part| {
+            part.index_start = part.index_start.saturating_add(index_offset);
+            part.face_id = part.face_id.saturating_add(face_offset as u32);
+            part
+        }));
+        for edge_set in child.spec.edge_sets {
+            edge_positions.extend(edge_set.positions);
+        }
+        stats.faces += child.stats.faces;
+        stats.missing_faces.extend(
+            child
+                .stats
+                .missing_faces
+                .into_iter()
+                .map(|item| item + face_offset),
+        );
+        stats.edges.wire_segments += child.stats.edges.wire_segments;
+        stats.edges.unique_edges += child.stats.edges.unique_edges;
+        stats.edges.duplicate_edges_removed += child.stats.edges.duplicate_edges_removed;
+        stats.tessellate_ms += child.stats.tessellate_ms;
+        stats.wireframe_ms += child.stats.wireframe_ms;
+        stats.convert_ms += child.stats.convert_ms;
+    }
+    if vertices.is_empty() || indices.is_empty() {
+        return Ok(None);
+    }
+    let mut spec = GeometrySpec::new(
+        step_shape_spec_id(shape, shape_index),
+        1,
+        GeometryFidelity::brep(),
+    );
+    spec.refinement = options.refinement_mode;
+    spec.vertices = vertices;
+    spec.indices = indices;
+    spec.parts = merged_parts;
+    if !edge_positions.is_empty() {
+        spec.push_edge_set(
+            EdgeSetKind::Feature,
+            EdgeSource::TopologicalTrim,
+            edge_positions,
+        );
+    }
+    spec.bounds = spec.compute_bounds();
+    spec.validate()
+        .map_err(|err| StepError::InvalidSpec(err.to_string()))?;
+    let materials = materials.unwrap_or_default();
+    stats.vertices = spec.vertices.len();
+    stats.triangles = spec.indices.len() / 3;
+    stats.parts = spec.parts.len();
+    stats.materials = materials.len();
+    Ok(Some(ConvertedShape {
+        spec,
+        materials,
+        stats,
+    }))
 }
 
 /// Render-space center of a shape's finite bounding box.
@@ -614,7 +1212,7 @@ pub fn convert_model_shape_to_geometry_spec(
 /// Convert one shape of a `BRepModel` with a caller-resolved deflection.
 ///
 /// This preserves XCAF face styles and material labels when
-/// `options.preserve_styles` is set; callers that compute one model-wide
+/// `options.preserve_styles` is set; callers with a pre-resolved model-level
 /// deflection (as the scene importer does) should use this entry point.
 pub fn convert_model_shape_with_deflection(
     model: &BRepModel,
@@ -884,7 +1482,6 @@ fn convert_shape_internal(
         } else {
             compute_vertex_normals(&raw)
         };
-
         let vertex_offset = vertices.len() as u32;
         let index_start = indices.len() as u32;
 
@@ -1229,14 +1826,17 @@ fn collect_wire_edges(
     let mut explorer = Explorer::new(shape, ShapeType::Edge);
     while explorer.more() {
         let current = explorer.current().clone();
-        let bounds_face = edge_faces
-            .get(&shape_map_key(&current))
-            .is_some_and(|faces| !faces.is_empty());
+        let faces = edge_faces.get(&shape_map_key(&current));
+        let bounds_face = faces.is_some_and(|faces| !faces.is_empty());
         if !bounds_face {
             explorer.next();
             continue;
         }
         let edge = Edge(current);
+        if is_smooth_or_seam_edge(&edge, faces.unwrap()) {
+            explorer.next();
+            continue;
+        }
         // Match `BRepMesh_CurveTessellator::init`, which halves both the linear
         // and angular deflection of the mesh parameters for the 3D edge curve.
         let polyline = edge_to_polyline_with_angular(
@@ -1290,6 +1890,20 @@ fn collect_wire_edges(
     }
     let wireframe_ms = wire_start.elapsed().as_secs_f64() * 1000.0;
     (edge_positions, stats, wireframe_ms)
+}
+
+/// Hide edges that are invisible in a shaded CAD presentation: periodic seam
+/// edges on closed surfaces and edges shared by two faces with G1/C1 or higher
+/// continuity. This mirrors what CAD viewers (e.g. OCCT/Mayo with face
+/// boundaries off) show: sharp C0 feature edges remain, smooth patch
+/// boundaries and seams do not stripe curved surfaces.
+fn is_smooth_or_seam_edge(edge: &Edge, faces: &[TopoShape]) -> bool {
+    if faces.len() >= 2 && occt_topo::tshape_continuity::max_continuity(edge) > 0 {
+        return true;
+    }
+    faces
+        .iter()
+        .any(|face| occt_topo::brep_tools::is_really_closed(edge, &Face(face.clone())))
 }
 
 fn quantize_point(point: [f32; 3], step: f64) -> [i64; 3] {

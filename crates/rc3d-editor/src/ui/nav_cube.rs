@@ -17,7 +17,11 @@ use rc3d_scene::SceneGraph;
 
 pub const SIZE: f32 = 118.0;
 pub const MARGIN: f32 = 10.0;
-const CHAMFER: f32 = 0.45;
+/// Chamfer width as a fraction of the cube half extent; keep bevel strips narrow.
+const CHAMFER: f32 = 0.32;
+const FACE_HALF: f32 = 1.0 - CHAMFER;
+const FACE_SPAN: f32 = FACE_HALF * 2.0;
+const LABEL_WORLD_HEIGHT: f32 = FACE_SPAN * 0.42;
 const ORBIT_SCALE: f32 = 0.012;
 
 struct NavFace {
@@ -32,7 +36,7 @@ fn faces() -> &'static [NavFace] {
 }
 
 fn build_faces() -> Vec<NavFace> {
-    let t = 1.0 - CHAMFER;
+    let t = FACE_HALF;
     let mut out = Vec::with_capacity(26);
 
     let face_spec = [
@@ -455,7 +459,7 @@ pub fn nav_cube_overlay() -> OverlayViewport {
                 size: 11.0,
                 color: [0.12, 0.14, 0.18, 1.0],
                 plane_aligned: true,
-                world_height: 0.62,
+                world_height: LABEL_WORLD_HEIGHT,
             }),
         );
         if let Some(e) = graph.get_mut(text_id) {

@@ -248,11 +248,18 @@ fn view_plane_footprint(
             if denom.abs() < 1.0e-7 {
                 continue;
             }
+            // The plane footprint is independent of the camera near/far range:
+            // reference overlays clamp clip-space depth in the shader, so rays
+            // are extended past the fitted clip planes to cover the viewport.
             let t = -normal.dot(near) / denom;
-            if !(0.0..=1.0).contains(&t) {
+            let hit = near + dir * t;
+            if !hit.is_finite() {
                 continue;
             }
-            let hit = near + dir * t;
+            let clip = vp * hit.extend(1.0);
+            if !clip.is_finite() || clip.w <= 1.0e-6 {
+                continue;
+            }
             let pu = hit.dot(u);
             let pv = hit.dot(v);
             if !pu.is_finite() || !pv.is_finite() {

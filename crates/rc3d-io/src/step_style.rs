@@ -10,8 +10,9 @@
 use std::collections::HashMap;
 
 use occt_exchange::xcaf_prs::{dispatch_face_styles, XcafPrsStyle};
-use occt_topo::topo_tools::faces_of;
 use occt_topo::tgeometry::GeometryRegistry;
+use occt_topo::topo_tools::faces_of;
+use rayon::prelude::*;
 use rc3d_core::math::Vec3;
 use rc3d_scene::node_data::{AlphaMode, MaterialNode};
 use serde::{Deserialize, Serialize};
@@ -197,11 +198,23 @@ pub fn snapshot_model_styles(
     let default_slot = 0u32;
     let mut face_styles: HashMap<usize, XcafPrsStyle> = HashMap::new();
     if options.preserve_styles {
-        for model_shape in &model.shapes {
-            let (node_style, shape_styles) = resolve_styles(Some((model, model_shape)), options);
-            for face in faces_of(&model_shape.shape) {
+        let resolved: Vec<(XcafPrsStyle, Vec<usize>, HashMap<usize, XcafPrsStyle>)> = model
+            .shapes
+            .par_iter()
+            .map(|model_shape| {
+                let (node_style, shape_styles) =
+                    resolve_styles(Some((model, model_shape)), options);
+                let face_keys = faces_of(&model_shape.shape)
+                    .into_iter()
+                    .map(|face| GeometryRegistry::shape_key(face.shape()))
+                    .collect();
+                (node_style, face_keys, shape_styles)
+            })
+            .collect();
+        for (node_style, face_keys, shape_styles) in resolved {
+            for key in face_keys {
                 face_styles
-                    .entry(GeometryRegistry::shape_key(face.shape()))
+                    .entry(key)
                     .or_insert_with(|| node_style.clone());
             }
             for (key, style) in shape_styles {

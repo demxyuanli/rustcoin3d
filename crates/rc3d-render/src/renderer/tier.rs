@@ -120,7 +120,7 @@ impl super::Renderer {
                 DisplayMode::Shaded
             };
         }
-        self.tier_wants_shadow = cfg.shadows;
+        self.tier_wants_shadow = self.shadow_override.unwrap_or(cfg.shadows);
         self.tier_wants_edges = cfg.edges;
         self.enable_taa = cfg.taa;
         self.enable_ldr_fxaa = cfg.fxaa && !cfg.taa && !self.enable_ldr_smaa && !self.enable_ldr_msaa;
@@ -215,7 +215,7 @@ impl super::Renderer {
         self.enable_volumetric_fog = look.fog;
         self.xray_mode = look.xray;
         self.grid_enabled = look.grid;
-        self.tier_wants_shadow = look.shadows;
+        self.tier_wants_shadow = self.shadow_override.unwrap_or(look.shadows);
         self.tier_wants_edges = look.edges || look.hidden_line;
         if look.hidden_line {
             self.global_display_mode = DisplayMode::HiddenLine;

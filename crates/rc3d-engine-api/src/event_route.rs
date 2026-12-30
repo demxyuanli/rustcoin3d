@@ -6,7 +6,7 @@ use rc3d_core::NodeId;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::PhysicalKey;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, OverlayPointerPhase};
 use crate::gizmo_bind::{scene_pick_matrices, viewport_pick_matrices};
 
 /// Options for [`Engine::handle_window_event`].
@@ -158,6 +158,29 @@ impl Engine {
                 | WindowEvent::MouseInput { .. }
                 | WindowEvent::MouseWheel { .. }
         );
+
+        let overlay_pointer_phase = match event {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => Some(OverlayPointerPhase::Press),
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => Some(OverlayPointerPhase::Release),
+            WindowEvent::CursorMoved { .. } => Some(OverlayPointerPhase::Move),
+            _ => None,
+        };
+        if let (Some(phase), Some(hook)) =
+            (overlay_pointer_phase, self.panel_overlay_pointer_hook.as_ref())
+        {
+            if hook(phase, cx, cy, ww, wh) {
+                result.overlay_consumed = true;
+                result.redraw = true;
+            }
+        }
         let cam_held = self.controller.middle_orbit_held
             || self.controller.left_orbit_held
             || self.controller.panning;
@@ -180,10 +203,12 @@ impl Engine {
         {
             match state {
                 ElementState::Pressed => {
-                    if let Some(ref hook) = self.panel_overlay_mouse_hook {
-                        result.overlay_consumed = hook(cx, cy, ww, wh);
-                        if result.overlay_consumed {
-                            result.redraw = true;
+                    if !result.overlay_consumed {
+                        if let Some(ref hook) = self.panel_overlay_mouse_hook {
+                            result.overlay_consumed = hook(cx, cy, ww, wh);
+                            if result.overlay_consumed {
+                                result.redraw = true;
+                            }
                         }
                     }
                     if !result.overlay_consumed {

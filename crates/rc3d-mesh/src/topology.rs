@@ -1,6 +1,7 @@
-use std::collections::HashMap;
-
 use rc3d_core::math::Vec3;
+use rc3d_core::utils::hash::FastHashMap;
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Packed edge key: canonical form where lo < hi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -50,7 +51,7 @@ pub struct TriangleMesh {
     pub tri_indices: Vec<u32>,
     pub faces: Vec<Face>,
     pub edges: Vec<Edge>,
-    pub edge_map: HashMap<EdgeKey, EdgeId>,
+    pub edge_map: FastHashMap<EdgeKey, EdgeId>,
     /// Per-vertex tangent (xyz) + handedness (w). Computed by `compute_tangents()`.
     pub tangents: Vec<[f32; 4]>,
 }
@@ -76,7 +77,9 @@ fn corner_angle(p: [Vec3; 3], k: usize) -> f32 {
     if lab < 1e-12 || lac < 1e-12 {
         return 0.0;
     }
-    (ab.dot(ac) / (lab * lac)).clamp(-1.0, 1.0).acos()
+    let cross = ab.cross(ac).length();
+    let dot = ab.dot(ac);
+    cross.atan2(dot)
 }
 
 impl TriangleMesh {
@@ -84,7 +87,7 @@ impl TriangleMesh {
     /// Vertices at the same position are deduplicated so edges are shared.
     pub fn from_tris(raw_positions: &[Vec3]) -> Self {
         let mut positions = Vec::new();
-        let mut pos_map: HashMap<[i64; 3], u32> = HashMap::new();
+        let mut pos_map: FastHashMap<[i64; 3], u32> = FastHashMap::default();
         let mut tri_indices = Vec::with_capacity(raw_positions.len());
 
         for p in raw_positions {
@@ -105,7 +108,7 @@ impl TriangleMesh {
             tri_indices,
             faces: Vec::with_capacity(raw_positions.len() / 3),
             edges: Vec::new(),
-            edge_map: HashMap::new(),
+            edge_map: FastHashMap::default(),
             tangents: Vec::new(),
         };
         mesh.build_topology();
@@ -116,19 +119,70 @@ impl TriangleMesh {
 
     /// Build from indexed triangle list (positions already shared by index).
     pub fn from_indexed(positions: &[Vec3], indices: &[u32]) -> Self {
+        Self::from_indexed_with_attributes(positions, indices, None, None)
+    }
+
+    /// Build from indexed triangles with optional authored normals / texcoords.
+    /// Authored normals skip the angle-weighted vertex normal pass.
+    pub fn from_indexed_with_attributes(
+        positions: &[Vec3],
+        indices: &[u32],
+        normals: Option<&[Vec3]>,
+        texcoords: Option<&[[f32; 2]]>,
+    ) -> Self {
+        Self::from_indexed_with_options(positions, indices, normals, texcoords, true, false)
+    }
+
+    /// Build from indexed triangles for `GeometrySpec` conversion. When neither
+    /// authored normals nor texture coordinates are present, the per-vertex
+    /// normal pass is skipped because crease splitting derives corner normals
+    /// from face normals and topology directly.
+    pub fn from_indexed_for_spec(
+        positions: &[Vec3],
+        indices: &[u32],
+        normals: Option<&[Vec3]>,
+        texcoords: Option<&[[f32; 2]]>,
+        positions_welded: bool,
+    ) -> Self {
+        Self::from_indexed_with_options(positions, indices, normals, texcoords, false, positions_welded)
+    }
+
+    fn from_indexed_with_options(
+        positions: &[Vec3],
+        indices: &[u32],
+        normals: Option<&[Vec3]>,
+        texcoords: Option<&[[f32; 2]]>,
+        compute_missing_normals: bool,
+        positions_welded: bool,
+    ) -> Self {
         let mut mesh = Self {
             positions: positions.to_vec(),
-            normals: vec![Vec3::ZERO; positions.len()],
-            texcoords: vec![[0.0, 0.0]; positions.len()],
+            normals: match normals {
+                Some(n) if n.len() == positions.len() => n.to_vec(),
+                _ => Vec::new(),
+            },
+            texcoords: match texcoords {
+                Some(tc) if tc.len() == positions.len() => tc.to_vec(),
+                _ => Vec::new(),
+            },
             tri_indices: indices.to_vec(),
             faces: Vec::with_capacity(indices.len() / 3),
             edges: Vec::new(),
-            edge_map: HashMap::new(),
+            edge_map: FastHashMap::default(),
             tangents: Vec::new(),
         };
-        mesh.build_topology();
+        mesh.build_topology_with_options(!positions_welded, !compute_missing_normals);
         mesh.compute_face_normals();
-        mesh.compute_vertex_normals();
+        if mesh.normals.len() != positions.len() {
+            let has_texcoords = mesh
+                .texcoords
+                .par_iter()
+                .any(|uv| uv[0] != 0.0 || uv[1] != 0.0);
+            if compute_missing_normals || has_texcoords {
+                mesh.normals = vec![Vec3::ZERO; positions.len()];
+                mesh.compute_vertex_normals();
+            }
+        }
         mesh
     }
 
@@ -150,7 +204,7 @@ impl TriangleMesh {
             tri_indices: indices.to_vec(),
             faces: Vec::with_capacity(indices.len() / 3),
             edges: Vec::new(),
-            edge_map: HashMap::new(),
+            edge_map: FastHashMap::default(),
             tangents: Vec::new(),
         };
         mesh.build_topology();
@@ -200,7 +254,7 @@ impl TriangleMesh {
             tri_indices,
             faces: Vec::with_capacity(n / 3),
             edges: Vec::new(),
-            edge_map: HashMap::new(),
+            edge_map: FastHashMap::default(),
             tangents: Vec::new(),
         };
         mesh.build_topology();
@@ -218,82 +272,193 @@ impl TriangleMesh {
             tri_indices: Vec::new(),
             faces: Vec::new(),
             edges: Vec::new(),
-            edge_map: HashMap::new(),
+            edge_map: FastHashMap::default(),
             tangents: Vec::new(),
         }
     }
 
     pub(crate) fn build_topology(&mut self) {
+        self.build_topology_with_options(true, false);
+    }
+
+    pub(crate) fn build_topology_with_options(&mut self, spatial_weld: bool, light: bool) {
         self.edge_map.clear();
         self.edges.clear();
         self.faces.clear();
+        let tri_count = self.tri_indices.len() / 3;
+        if tri_count == 0 {
+            return;
+        }
 
         // Topology is shared by spatial position, not by raw vertex index.
         // UV seams and flat-shaded triangle lists duplicate positions per corner;
         // without spatial welding those seams would look like open boundaries
         // and every triangulation edge would be reported as a feature edge.
-        let mut weld_map: HashMap<[i64; 3], u32> = HashMap::with_capacity(self.positions.len());
-        let mut weld_ids: Vec<u32> = Vec::with_capacity(self.positions.len());
-        for (i, p) in self.positions.iter().enumerate() {
-            let key = quantize(*p);
-            let canonical = *weld_map.entry(key).or_insert(i as u32);
-            weld_ids.push(canonical);
+        let weld_ids: Option<Vec<u32>> = if spatial_weld {
+            let n = self.positions.len();
+            let mut pairs: Vec<([i64; 3], u32)> = self
+                .positions
+                .par_iter()
+                .copied()
+                .enumerate()
+                .map(|(i, p)| (quantize(p), i as u32))
+                .collect();
+            pairs.par_sort_unstable();
+            let starts: Vec<u32> = (0..pairs.len())
+                .into_par_iter()
+                .filter(|&i| i == 0 || pairs[i].0 != pairs[i - 1].0)
+                .map(|i| i as u32)
+                .collect();
+            let mut ids = vec![0u32; n];
+            let ids_addr = ids.as_mut_ptr() as usize;
+            starts.par_iter().enumerate().for_each(|(gi, &start)| {
+                let start = start as usize;
+                let end = if gi + 1 < starts.len() {
+                    starts[gi + 1] as usize
+                } else {
+                    pairs.len()
+                };
+                let canonical = pairs[start].1;
+                let ids_ptr = ids_addr as *mut u32;
+                for pair in &pairs[start..end] {
+                    unsafe {
+                        *ids_ptr.add(pair.1 as usize) = canonical;
+                    }
+                }
+            });
+            Some(ids)
+        } else {
+            None
+        };
+
+        #[derive(Clone, Copy)]
+        struct EdgeRec {
+            key: u64,
+            face: u32,
+            va: u32,
+            vb: u32,
         }
 
-        let tri_count = self.tri_indices.len() / 3;
-        for fi in 0..tri_count {
-            let v0 = self.tri_indices[fi * 3];
-            let v1 = self.tri_indices[fi * 3 + 1];
-            let v2 = self.tri_indices[fi * 3 + 2];
-            let verts = [v0, v1, v2];
-            let mut edge_ids = [EdgeId(0), EdgeId(0), EdgeId(0)];
-            let mut adj = [None, None, None];
-
-            for i in 0..3 {
-                let va = verts[i];
-                let vb = verts[(i + 1) % 3];
-                let wa = weld_ids[va as usize];
-                let wb = weld_ids[vb as usize];
-                let ek = EdgeKey::new(wa, wb);
-                let eid = match self.edge_map.get(&ek) {
-                    Some(&id) => {
-                        // Second face sharing this edge
-                        adj[i] = self.edges[id.0 as usize].faces[0];
-                        self.edges[id.0 as usize].faces[1] = Some(FaceId(fi as u32));
-                        id
-                    }
-                    None => {
-                        let id = EdgeId(self.edges.len() as u32);
-                        self.edges.push(Edge {
-                            vertices: [va, vb],
-                            faces: [Some(FaceId(fi as u32)), None],
-                        });
-                        self.edge_map.insert(ek, id);
-                        id
-                    }
-                };
-                edge_ids[i] = eid;
-            }
-
-            self.faces.push(Face {
-                vertices: verts,
+        let tri_indices = &self.tri_indices;
+        self.faces = (0..tri_count)
+            .into_par_iter()
+            .map(|fi| Face {
+                vertices: [
+                    tri_indices[fi * 3],
+                    tri_indices[fi * 3 + 1],
+                    tri_indices[fi * 3 + 2],
+                ],
                 normal: Vec3::ZERO,
-                edges: edge_ids,
-                adjacent_faces: adj,
+                edges: [EdgeId(0), EdgeId(0), EdgeId(0)],
+                adjacent_faces: [None, None, None],
+            })
+            .collect();
+
+        let rec_count = tri_count * 3;
+        let mut recs = Vec::<EdgeRec>::with_capacity(rec_count);
+        unsafe {
+            recs.set_len(rec_count);
+        }
+        recs.par_chunks_exact_mut(3)
+            .enumerate()
+            .for_each(|(fi, chunk)| {
+                let verts = [
+                    tri_indices[fi * 3],
+                    tri_indices[fi * 3 + 1],
+                    tri_indices[fi * 3 + 2],
+                ];
+                for i in 0..3 {
+                    let va = verts[i];
+                    let vb = verts[(i + 1) % 3];
+                    let (wa, wb) = match &weld_ids {
+                        Some(ids) => (ids[va as usize], ids[vb as usize]),
+                        None => (va, vb),
+                    };
+                    chunk[i] = EdgeRec {
+                        key: EdgeKey::new(wa, wb).0,
+                        face: fi as u32,
+                        va,
+                        vb,
+                    };
+                }
+            });
+        recs.par_sort_unstable_by_key(|rec| ((rec.key as u128) << 32) | rec.face as u128);
+
+        let mut starts = Vec::new();
+        if !recs.is_empty() {
+            starts.push(0u32);
+            for i in 1..recs.len() {
+                if recs[i].key != recs[i - 1].key {
+                    starts.push(i as u32);
+                }
+            }
+        }
+        self.edges = starts
+            .par_iter()
+            .enumerate()
+            .map(|(eid, &start)| {
+                let start = start as usize;
+                let end = if eid + 1 < starts.len() {
+                    starts[eid + 1] as usize
+                } else {
+                    recs.len()
+                };
+                let first = recs[start];
+                let second = if end - start >= 2 {
+                    Some(FaceId(recs[end - 1].face))
+                } else {
+                    None
+                };
+                Edge {
+                    vertices: [first.va, first.vb],
+                    faces: [Some(FaceId(first.face)), second],
+                }
+            })
+            .collect();
+        if !light {
+            self.edge_map.reserve(starts.len());
+            for (eid, &start) in starts.iter().enumerate() {
+                self.edge_map
+                    .insert(EdgeKey(recs[start as usize].key), EdgeId(eid as u32));
+            }
+        }
+        if !light {
+            let weld_ids = weld_ids.as_deref();
+            let edges = &self.edges;
+            let edge_map = &self.edge_map;
+            self.faces.par_iter_mut().enumerate().for_each(|(fi, face)| {
+                let verts = face.vertices;
+                for k in 0..3 {
+                    let va = verts[k];
+                    let vb = verts[(k + 1) % 3];
+                    let (wa, wb) = match weld_ids {
+                        Some(ids) => (ids[va as usize], ids[vb as usize]),
+                        None => (va, vb),
+                    };
+                    let eid = edge_map[&EdgeKey::new(wa, wb)];
+                    face.edges[k] = eid;
+                    let edge = &edges[eid.0 as usize];
+                    face.adjacent_faces[k] = if edge.faces[0] == Some(FaceId(fi as u32)) {
+                        None
+                    } else {
+                        edge.faces[0]
+                    };
+                }
             });
         }
     }
 
     pub(crate) fn compute_face_normals(&mut self) {
-        for fi in 0..self.faces.len() {
-            let v = self.faces[fi].vertices;
-            let p0 = self.positions[v[0] as usize];
-            let p1 = self.positions[v[1] as usize];
-            let p2 = self.positions[v[2] as usize];
+        let positions = &self.positions;
+        self.faces.par_iter_mut().for_each(|face| {
+            let v = face.vertices;
+            let p0 = positions[v[0] as usize];
+            let p1 = positions[v[1] as usize];
+            let p2 = positions[v[2] as usize];
             let cross = (p1 - p0).cross(p2 - p0);
             let len = cross.length();
-            self.faces[fi].normal = if len > 1e-20 { cross / len } else { Vec3::Y };
-        }
+            face.normal = if len > 1e-20 { cross / len } else { Vec3::Y };
+        });
     }
 
     pub(crate) fn compute_vertex_normals(&mut self) {
@@ -391,10 +556,15 @@ impl TriangleMesh {
 
     /// Generate all edges as line-list vertex positions.
     pub fn edge_line_positions(&self) -> Vec<[f32; 3]> {
-        let mut positions = Vec::with_capacity(self.edges.len() * 2);
-        for edge in &self.edges {
-            self.push_edge_line(edge, &mut positions);
-        }
+        let mut positions = vec![[0.0f32; 3]; self.edges.len() * 2];
+        let mesh_positions = &self.positions;
+        positions
+            .par_chunks_exact_mut(2)
+            .zip(self.edges.par_iter())
+            .for_each(|(dst, edge)| {
+                dst[0] = mesh_positions[edge.vertices[0] as usize].to_array();
+                dst[1] = mesh_positions[edge.vertices[1] as usize].to_array();
+            });
         positions
     }
 
@@ -463,7 +633,9 @@ impl TriangleMesh {
     pub const DEFAULT_FEATURE_EDGE_CREASE_DEG: f32 = 30.0;
 
     /// Default smoothing crease angle (degrees) used when splitting vertex normals.
-    pub const DEFAULT_NORMAL_CREASE_DEG: f32 = 45.0;
+    /// 60 degrees smooths coarse curved facets (low-poly cylinders/spheres) with
+    /// angle-weighted vertex normals while keeping 90-degree CAD corners crisp.
+    pub const DEFAULT_NORMAL_CREASE_DEG: f32 = 60.0;
 
     /// Boundary + crease edges for static visualization (`ShadedWithEdges`), not full triangulation.
     ///
@@ -471,22 +643,34 @@ impl TriangleMesh {
     /// angle between face normals exceeds `crease_angle_deg` (HOOPS hard + perimeter).
     pub fn edge_line_positions_feature(&self, crease_angle_deg: f32) -> Vec<[f32; 3]> {
         let cos_thresh = crease_angle_deg.to_radians().cos();
-        let mut positions = Vec::new();
-        for edge in &self.edges {
-            match (edge.faces[0], edge.faces[1]) {
-                (None, None) => {}
-                (Some(_), None) | (None, Some(_)) => {
-                    self.push_edge_line(edge, &mut positions);
-                }
-                (Some(_), Some(_)) => {
-                    if let Some(d) = self.interior_dihedral_cos(edge) {
-                        if d < cos_thresh {
-                            self.push_edge_line(edge, &mut positions);
-                        }
-                    }
-                }
-            }
-        }
+        let keep: Vec<bool> = self
+            .edges
+            .par_iter()
+            .map(|edge| match (edge.faces[0], edge.faces[1]) {
+                (None, None) => false,
+                (Some(_), None) | (None, Some(_)) => true,
+                (Some(_), Some(_)) => self
+                    .interior_dihedral_cos(edge)
+                    .is_some_and(|d| d < cos_thresh),
+            })
+            .collect();
+        let kept_idx: Vec<u32> = keep
+            .par_iter()
+            .enumerate()
+            .filter(|(_, is_feature)| **is_feature)
+            .map(|(i, _)| i as u32)
+            .collect();
+        let mut positions = vec![[0.0f32; 3]; kept_idx.len() * 2];
+        let mesh_positions = &self.positions;
+        let edges = &self.edges;
+        positions
+            .par_chunks_exact_mut(2)
+            .zip(kept_idx.par_iter())
+            .for_each(|(dst, &ei)| {
+                let edge = &edges[ei as usize];
+                dst[0] = mesh_positions[edge.vertices[0] as usize].to_array();
+                dst[1] = mesh_positions[edge.vertices[1] as usize].to_array();
+            });
         positions
     }
 
@@ -500,6 +684,28 @@ impl TriangleMesh {
     /// Requires positions, normals, texcoords, and triangle indices to be populated.
     pub fn compute_tangents(&mut self) {
         let vcount = self.positions.len();
+        let has_uv = self
+            .texcoords
+            .par_iter()
+            .any(|uv| uv[0] != 0.0 || uv[1] != 0.0);
+        if !has_uv {
+            let normals = &self.normals;
+            self.tangents = (0..vcount)
+                .into_par_iter()
+                .map(|i| {
+                    let n = normals.get(i).copied().unwrap_or(Vec3::Y);
+                    let n = if n.length_squared().is_finite() && n.length_squared() > 1e-20 {
+                        n.normalize()
+                    } else {
+                        Vec3::Y
+                    };
+                    let ref_axis = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                    let tangent = n.cross(ref_axis).normalize();
+                    [tangent.x, tangent.y, tangent.z, 1.0]
+                })
+                .collect();
+            return;
+        }
         let mut tan1 = vec![Vec3::ZERO; vcount];
         let mut tan2 = vec![Vec3::ZERO; vcount];
 
@@ -578,68 +784,252 @@ impl TriangleMesh {
     /// hard edges (90-degree corners, cap rims, box edges) receive crisp normals
     /// instead of smearing one averaged normal across both sides.
     pub fn phong_buffers_creased(&self, crease_angle_deg: f32) -> (Vec<[f32; 12]>, Vec<u32>) {
-        let cos_thresh = crease_angle_deg.to_radians().cos().clamp(-1.0, 1.0);
+        // Small tolerance keeps facets exactly at the crease angle smooth instead
+        // of splitting because of float rounding in the cosine comparison.
+        let cos_thresh = (crease_angle_deg.to_radians().cos() - 1e-4).clamp(-1.0, 1.0);
         let vcount = self.positions.len();
-        let mut vertex_faces: Vec<Vec<u32>> = vec![Vec::new(); vcount];
-        for (fi, f) in self.faces.iter().enumerate() {
-            for &v in &f.vertices {
-                if let Some(list) = vertex_faces.get_mut(v as usize) {
-                    list.push(fi as u32);
-                }
-            }
+        let fcount = self.faces.len();
+        if fcount == 0 {
+            return (Vec::new(), Vec::new());
         }
 
-        let default_uv = [0.0f32, 0.0];
-        let default_tangent = [1.0f32, 0.0, 0.0, 1.0];
-        let mut out_vertices: Vec<[f32; 12]> = Vec::new();
-        let mut out_indices: Vec<u32> = Vec::with_capacity(self.faces.len() * 3);
-        let mut dedupe: HashMap<(u32, i32, i32, i32), u32> = HashMap::new();
-
-        for f in &self.faces {
-            let fnorm = f.normal;
+        // CSR vertex -> incident (face, corner) adjacency.
+        let counts: Vec<AtomicU32> = (0..vcount).map(|_| AtomicU32::new(0)).collect();
+        self.faces.par_iter().for_each(|f| {
+            for &v in &f.vertices {
+                let vi = v as usize;
+                if vi < vcount {
+                    counts[vi].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        let mut offsets = vec![0u32; vcount + 1];
+        for i in 0..vcount {
+            offsets[i + 1] = offsets[i] + counts[i].load(Ordering::Relaxed);
+        }
+        let cursor: Vec<AtomicU32> = offsets[..vcount]
+            .iter()
+            .map(|&start| AtomicU32::new(start))
+            .collect();
+        let adjacency = vec![0u32; offsets[vcount] as usize];
+        let adj_ptr = adjacency.as_ptr() as usize;
+        self.faces.par_iter().enumerate().for_each(|(fi, f)| {
             for k in 0..3 {
-                let v = f.vertices[k];
-                let vf = vertex_faces.get(v as usize);
-                let mut n = Vec3::ZERO;
-                if let Some(list) = vf {
-                    for &gf in list {
-                        let g = &self.faces[gf as usize];
-                        if g.normal.dot(fnorm) >= cos_thresh {
-                            let gp = [
-                                self.positions[g.vertices[0] as usize],
-                                self.positions[g.vertices[1] as usize],
-                                self.positions[g.vertices[2] as usize],
-                            ];
-                            let kk = g.vertices.iter().position(|&x| x == v).unwrap_or(0);
-                            n += g.normal * corner_angle(gp, kk);
-                        }
+                let vi = f.vertices[k] as usize;
+                if vi < vcount {
+                    let slot = cursor[vi].fetch_add(1, Ordering::Relaxed) as usize;
+                    unsafe {
+                        *(adj_ptr as *mut u32).add(slot) = ((fi as u32) << 2) | k as u32;
                     }
                 }
-                let n = if n.length_squared() > 1e-20 {
-                    n.normalize()
-                } else {
-                    fnorm
-                };
-                let key = (
-                    v,
-                    (n.x * 32767.0).round() as i32,
-                    (n.y * 32767.0).round() as i32,
-                    (n.z * 32767.0).round() as i32,
-                );
-                let idx = *dedupe.entry(key).or_insert_with(|| {
-                    let id = out_vertices.len() as u32;
-                    let p = self.positions[v as usize];
-                    let uv = self.texcoords.get(v as usize).copied().unwrap_or(default_uv);
-                    let t = self.tangents.get(v as usize).copied().unwrap_or(default_tangent);
-                    out_vertices.push([
-                        p.x, p.y, p.z, n.x, n.y, n.z, uv[0], uv[1],
-                        t[0], t[1], t[2], t[3],
-                    ]);
-                    id
-                });
-                out_indices.push(idx);
+            }
+        });
+        let corner_angles: Vec<[f32; 3]> = self
+            .faces
+            .par_iter()
+            .map(|f| {
+                let p = [
+                    self.positions[f.vertices[0] as usize],
+                    self.positions[f.vertices[1] as usize],
+                    self.positions[f.vertices[2] as usize],
+                ];
+                [
+                    corner_angle(p, 0),
+                    corner_angle(p, 1),
+                    corner_angle(p, 2),
+                ]
+            })
+            .collect();
+        let corner_normals: Vec<[[f32; 3]; 3]> = self
+            .faces
+            .par_iter()
+            .map(|f| {
+                let fnorm = f.normal;
+                let mut out = [[0.0f32; 3]; 3];
+                for k in 0..3 {
+                    let vi = f.vertices[k] as usize;
+                    let mut n = Vec3::ZERO;
+                    if vi < vcount {
+                        let start = offsets[vi] as usize;
+                        let end = offsets[vi + 1] as usize;
+                        for &packed in &adjacency[start..end] {
+                            let gf = (packed >> 2) as usize;
+                            let gk = (packed & 3) as usize;
+                            let g = &self.faces[gf];
+                            if g.normal.dot(fnorm) >= cos_thresh {
+                                n += g.normal * corner_angles[gf][gk];
+                            }
+                        }
+                    }
+                    let n = if n.length_squared() > 1e-20 {
+                        n.normalize()
+                    } else {
+                        fnorm
+                    };
+                    out[k] = [n.x, n.y, n.z];
+                }
+                out
+            })
+            .collect();
+        let quantize_n = |n: [f32; 3]| -> (i32, i32, i32) {
+            (
+                (n[0] * 32767.0).round() as i32,
+                (n[1] * 32767.0).round() as i32,
+                (n[2] * 32767.0).round() as i32,
+            )
+        };
+
+        // Most vertices stay smooth (all incident corners share one normal).
+        // Detect split vertices in parallel and give unsplit vertices a direct
+        // per-vertex output slot, avoiding millions of hash lookups.
+        let corner_keys: Vec<[(i32, i32, i32); 3]> = corner_normals
+            .par_iter()
+            .map(|ns| [quantize_n(ns[0]), quantize_n(ns[1]), quantize_n(ns[2])])
+            .collect();
+        let split_flags: Vec<bool> = (0..vcount)
+            .into_par_iter()
+            .map(|v| {
+                let start = offsets[v] as usize;
+                let end = offsets[v + 1] as usize;
+                if start >= end {
+                    return false;
+                }
+                let first = adjacency[start];
+                let pk = corner_keys[(first >> 2) as usize][(first & 3) as usize];
+                adjacency[start..end].iter().any(|&packed| {
+                    corner_keys[(packed >> 2) as usize][(packed & 3) as usize] != pk
+                })
+            })
+            .collect();
+        let default_uv = [0.0f32, 0.0];
+        let pack_vertex = |v: u32, n: [f32; 3]| -> [f32; 12] {
+            let p = self.positions[v as usize];
+            let uv = self.texcoords.get(v as usize).copied().unwrap_or(default_uv);
+            let t = match self.tangents.get(v as usize).copied() {
+                Some(t) => t,
+                None => {
+                    let nv = Vec3::new(n[0], n[1], n[2]);
+                    let ref_axis = if nv.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                    let tan = nv.cross(ref_axis).normalize();
+                    [tan.x, tan.y, tan.z, 1.0]
+                }
+            };
+            [
+                p.x, p.y, p.z, n[0], n[1], n[2], uv[0], uv[1],
+                t[0], t[1], t[2], t[3],
+            ]
+        };
+
+        let mut base_out: Vec<u32> = vec![u32::MAX; vcount];
+        let mut unsplit_count = 0u32;
+        for v in 0..vcount {
+            if !split_flags[v] && offsets[v] < offsets[v + 1] {
+                base_out[v] = unsplit_count;
+                unsplit_count += 1;
             }
         }
+        let mut slot_to_vertex = vec![0u32; unsplit_count as usize];
+        for v in 0..vcount {
+            let slot = base_out[v];
+            if slot != u32::MAX {
+                slot_to_vertex[slot as usize] = v as u32;
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct SplitRec {
+            key: [u32; 4],
+            packed: u32,
+        }
+        let split_flags_ref = &split_flags;
+        let faces_ref = &self.faces;
+        let mut split_recs: Vec<SplitRec> = (0..fcount)
+            .into_par_iter()
+            .flat_map_iter(|fi| {
+                let f = &faces_ref[fi];
+                let mut local = [SplitRec {
+                    key: [0; 4],
+                    packed: 0,
+                }; 3];
+                let mut n = 0usize;
+                for k in 0..3 {
+                    let vi = f.vertices[k] as usize;
+                    if vi < vcount && split_flags_ref[vi] {
+                        let (q0, q1, q2) = corner_keys[fi][k];
+                        local[n] = SplitRec {
+                            key: [f.vertices[k], q0 as u32, q1 as u32, q2 as u32],
+                            packed: ((fi as u32) << 2) | k as u32,
+                        };
+                        n += 1;
+                    }
+                }
+                local.into_iter().take(n)
+            })
+            .collect();
+        split_recs.par_sort_unstable_by(|a, b| a.key.cmp(&b.key).then(a.packed.cmp(&b.packed)));
+        let split_starts: Vec<u32> = (0..split_recs.len())
+            .into_par_iter()
+            .filter(|&i| i == 0 || split_recs[i].key != split_recs[i - 1].key)
+            .map(|i| i as u32)
+            .collect();
+        let split_count = split_starts.len();
+        let mut out_vertices = vec![[0.0f32; 12]; unsplit_count as usize + split_count];
+        out_vertices[..unsplit_count as usize]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(slot, dst)| {
+                let v = slot_to_vertex[slot];
+                let start = offsets[v as usize] as usize;
+                let packed = adjacency[start];
+                let gf = (packed >> 2) as usize;
+                let gk = (packed & 3) as usize;
+                let n = corner_normals[gf][gk];
+                *dst = pack_vertex(v, n);
+            });
+        let split_vert_addr = out_vertices[unsplit_count as usize..].as_mut_ptr() as usize;
+        split_starts.par_iter().enumerate().for_each(|(id, &start)| {
+            let rec = split_recs[start as usize];
+            let fi = (rec.packed >> 2) as usize;
+            let k = (rec.packed & 3) as usize;
+            let v = rec.key[0];
+            let n = corner_normals[fi][k];
+            unsafe {
+                *(split_vert_addr as *mut [f32; 12]).add(id) = pack_vertex(v, n);
+            }
+        });
+
+        let mut out_indices = vec![0u32; fcount * 3];
+        let index_addr = out_indices.as_mut_ptr() as usize;
+        split_starts.par_iter().enumerate().for_each(|(id, &start)| {
+            let start = start as usize;
+            let end = if id + 1 < split_starts.len() {
+                split_starts[id + 1] as usize
+            } else {
+                split_recs.len()
+            };
+            let out_id = unsplit_count + id as u32;
+            let index_ptr = index_addr as *mut u32;
+            for rec in &split_recs[start..end] {
+                let fi = (rec.packed >> 2) as usize;
+                let k = (rec.packed & 3) as usize;
+                unsafe {
+                    *index_ptr.add(fi * 3 + k) = out_id;
+                }
+            }
+        });
+        let base_out_ref = &base_out;
+        out_indices
+            .par_chunks_exact_mut(3)
+            .enumerate()
+            .for_each(|(fi, dst)| {
+                let verts = faces_ref[fi].vertices;
+                for k in 0..3 {
+                    let vi = verts[k] as usize;
+                    if vi < vcount && !split_flags_ref[vi] {
+                        dst[k] = base_out_ref[vi];
+                    }
+                }
+            });
         (out_vertices, out_indices)
     }
 
@@ -649,7 +1039,7 @@ impl TriangleMesh {
         let default_tangent = [1.0f32, 0.0, 0.0, 1.0];
         let vertices: Vec<[f32; 12]> = self
             .positions
-            .iter()
+            .par_iter()
             .enumerate()
             .map(|(i, p)| {
                 let n = self.normals.get(i).copied().unwrap_or(Vec3::ZERO);
@@ -669,11 +1059,11 @@ impl TriangleMesh {
         if self.positions.is_empty() {
             return rc3d_core::Aabb::empty();
         }
-        let mut aabb = rc3d_core::Aabb::from_point(self.positions[0]);
-        for p in &self.positions[1..] {
-            aabb = aabb.union(&rc3d_core::Aabb::from_point(*p));
-        }
-        aabb
+        self.positions
+            .par_iter()
+            .copied()
+            .map(rc3d_core::Aabb::from_point)
+            .reduce(rc3d_core::Aabb::empty, |a, b| a.union(&b))
     }
 }
 
@@ -893,7 +1283,7 @@ mod tests {
             tri_indices: vec![0, 1, 2],
             faces: Vec::new(),
             edges: Vec::new(),
-            edge_map: HashMap::new(),
+            edge_map: FastHashMap::default(),
             tangents: Vec::new(),
         };
         mesh.compute_tangents();

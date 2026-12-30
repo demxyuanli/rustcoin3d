@@ -40,6 +40,14 @@ pub enum FbxError {
 ///    create Rust bindings via `extern "C"`. This is the path for full FBX coverage
 ///    including ASCII format.
 pub fn parse_fbx_file(path: &Path) -> Result<SceneGraph, FbxError> {
+    parse_fbx_file_with_progress(path, &|_, _| {})
+}
+
+pub fn parse_fbx_file_with_progress(
+    path: &Path,
+    progress: crate::ImportProgress<'_>,
+) -> Result<SceneGraph, FbxError> {
+    progress(0.05, "Parsing FBX");
     let file = std::fs::File::open(path)?;
     let reader = BufReader::new(file);
 
@@ -47,7 +55,10 @@ pub fn parse_fbx_file(path: &Path) -> Result<SceneGraph, FbxError> {
         Ok(fbxcel::pull_parser::any::AnyParser::V7400(parser)) => {
             let mut fbxp = FbxParser::new(parser);
             let data = fbxp.parse()?;
-            build_scene(&data)
+            progress(0.6, "Building FBX scene");
+            let graph = build_scene(&data)?;
+            progress(1.0, "Ready");
+            Ok(graph)
         }
         Ok(_) => Err(FbxError::UnsupportedVersion),
         Err(e) => Err(FbxError::Parse(format!("Failed to create FBX parser: {e}"))),

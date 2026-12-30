@@ -167,7 +167,7 @@ impl Renderer {
         dc: &DrawCall,
         handle: Option<crate::gpu_resource::MeshId>,
         kind: EdgeLineKind,
-    ) {
+    ) -> bool {
         if let Some(mesh_id) = handle {
             if let Some(mesh) = self.get_mesh(mesh_id) {
                 let (buf, count) = match kind {
@@ -181,7 +181,7 @@ impl Renderer {
                     if count > 0 {
                         pass.set_vertex_buffer(0, edge_buffer.slice(..));
                         pass.draw(0..count, 0..1);
-                        return;
+                        return true;
                     }
                 }
             }
@@ -190,9 +190,22 @@ impl Renderer {
             EdgeLineKind::Feature => &dc.edge_positions,
             EdgeLineKind::WireframeFull => &dc.wireframe_edge_positions,
         };
+        if cpu_edges.len() < 2 {
+            return false;
+        }
+        let expanded_bytes = (cpu_edges.len() / 2) as u64
+            * 6
+            * std::mem::size_of::<crate::vertex::LineVertexExpanded>() as u64;
+        if expanded_bytes > self.device.limits().max_buffer_size {
+            log::warn!(
+                "Skipping expanded edge upload: {} bytes exceeds device max buffer size",
+                expanded_bytes
+            );
+            return false;
+        }
         let verts = crate::gpu_resource::GpuResourceManager::expand_edge_vertices(cpu_edges);
         if verts.is_empty() {
-            return;
+            return false;
         }
         let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Edge Expanded VB (CPU)"),
@@ -201,6 +214,7 @@ impl Renderer {
         });
         pass.set_vertex_buffer(0, vb.slice(..));
         pass.draw(0..verts.len() as u32, 0..1);
+        true
     }
 
     pub(crate) fn bind_and_draw_edges(
@@ -233,6 +247,15 @@ impl Renderer {
             EdgeLineKind::WireframeFull => &dc.wireframe_edge_positions,
         };
         if !cpu_edges.is_empty() {
+            let required_bytes = cpu_edges.len() as u64
+                * std::mem::size_of::<LineVertex>() as u64;
+            if required_bytes > self.device.limits().max_buffer_size {
+                log::warn!(
+                    "Skipping edge line upload: {} bytes exceeds device max buffer size",
+                    required_bytes
+                );
+                return;
+            }
             let line_verts: Vec<LineVertex> = cpu_edges
                 .iter()
                 .map(|&p| LineVertex { position: p })
@@ -395,6 +418,7 @@ impl Renderer {
             + pool_bytes(&self.gpu.shadow_pool)
             + pool_bytes(&self.gpu.flat_pool)
             + pool_bytes(&self.gpu.section_cap_pool)
+            + pool_bytes(&self.gpu.section_line_pool)
     }
 
     fn estimate_gpu_mesh_bytes(&self, visible: &[&DrawCall]) -> u64 {

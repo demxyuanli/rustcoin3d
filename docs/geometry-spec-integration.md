@@ -315,11 +315,11 @@ match engine.submit_refinement_response(resp) {
 `rc3d_io::parse_step_file` / `parse_step_file_with_options` 通过 `dogs`（OCCT 移植）的 `occt-exchange` 与 `occt-topo` 在同一进程内完成 STEP 加载与网格化，`rc3d_io::import_file` 对 `.step` / `.stp` 自动走该路径：
 
 - `parse_step_model` 用 `read_step_file` 解析文档并保留 `BRepModel` / `TopoShape` / XCAF 样式，供需要建模、验证或选择的宿主继续持有。
-- 偏差由 `StepDeflection` 描述并提前校验：`Prs3dHeuristic`（OCCT `Prs3d::GetDeflection` 包围盒启发式，默认）、`Absolute(value)`、`BBoxRelative(coef)`；`resolve_step_deflection` 可对单个 `TopoShape` 求值。角度偏差由 `StepImportOptions::angular_deflection_deg` 传入（默认 `DEFAULT_STEP_ANGULAR_DEFLECTION_DEG = 20.0`，即 OCCT `Prs3d_Drawer::DeviationAngle` / Mayo Normal 质量；有效范围 `(0, 180)`），面网格走 `tessellate_shape_with_angle`，边折线走 `edge_to_polyline_with_angular` 并按 `BRepMesh_CurveTessellator` 将线偏差/角偏差各减半，避免圆弧与曲面退化为多边形折线。
+- 偏差由 `StepDeflection` 描述并提前校验：`Prs3dHeuristic`（OCCT `Prs3d::GetDeflection` 包围盒启发式，默认）、`Absolute(value)`、`BBoxRelative(coef)`；`resolve_step_deflection` 可对单个 `TopoShape` 求值。场景导入按整个模型包围盒统一解析偏差；Mayo 的 `computeBRepMesh` 同样只作用于 `diffTopLevelFreeShapes` 返回的顶层自由形状标签，单根装配体即按整机包围盒解析，因此不做逐部件加密。角度偏差由 `StepImportOptions::angular_deflection_deg` 传入（默认 `DEFAULT_STEP_ANGULAR_DEFLECTION_DEG = 20.0`，即 OCCT `Prs3d_Drawer::DeviationAngle` / Mayo Normal 质量；有效范围 `(0, 180)`），面网格走 `tessellate_shape_with_angle`，边折线走 `edge_to_polyline_with_angular` 并按 `BRepMesh_CurveTessellator` 将线偏差/角偏差各减半，避免圆弧与曲面退化为多边形折线。
 - 转换入口公开且与场景导入共用同一实现：`convert_shape_to_geometry_spec`（裸 `TopoShape`，无样式时使用 `fallback_style_color`）、`convert_model_shape_to_geometry_spec` / `convert_model_shape_with_deflection`（保留 XCAF 面样式与材质标签，可由调用方传入模型级统一偏差）。返回 `ConvertedShape { spec, materials, stats }`，其中 `stats` 含偏差、面数、缺失面索引、顶点/三角形/parts/材质数量、边统计（`wire_segments` / `unique_edges` / `duplicate_edges_removed`）与分阶段耗时。
 - `StepImportOptions` 统一参数：`deflection`、`angular_deflection_deg`（角度偏差，度，默认 20）、`refinement_mode`（`Static` / `ScreenSpace`）、`edge_dedup_tolerance`（相对偏差，`<= 0` 关闭去重）、`preserve_styles`、`double_sided`、`fallback_style_color`、`fallback_metallic`、`fallback_roughness`，并支持 serde 持久化（`ViewportConfig.import` 与 `viewport.json` 直接承载该字段）。
 - 每个 `ModelShape` 输出一个 `IndexedFaceSet` 节点：`tessellate_shape_with_angle`（线性偏差 + `angular_deflection_deg` 角偏差）逐面三角化，顶点法线采用 OCCT 显示管线口径（`StdPrs_ShadedShape::fillTriangles` / `BRepLib_ToolTriangulatedShape::ComputeNormals`）：优先在三角化 UV 节点处解析曲面法线（`occt_topo::shape_mesh::FaceTessellation::normals`），按面 occurrence 朝向/镜像翻转并施加 face location，仅在 UV 或曲面法线不可用时回退到 `compute_vertex_normals`。这样避免各向异性长条三角化在圆柱/圆锥/环面/BSpline 曲面上产生法线平均偏差与可见细长三角形明暗面；面样式经 `dispatch_face_styles` 转为独立 `MaterialNode` 调色板，`GeometryPart.material_slot` 指向对应槽位、`face_id` 为内核面序号；`ConvertedShape::into_indexed_face_set` 将文档与调色板一起挂载。
-- `mesh_wireframe` 的折线按焊缝量化去重后写入 `EdgeSetKind::Feature` / `EdgeSource::TopologicalTrim`，由渲染器统一边线管线绘制。
+- `mesh_wireframe` 的折线按焊缝量化去重后写入 `EdgeSetKind::Feature` / `EdgeSource::TopologicalTrim`，由渲染器统一边线管线绘制；`collect_wire_edges` 跳过闭合周期面的 seam 边以及共享面间 `MaxContinuity > C0`（G1/C1 及以上）的光滑边，仅保留 C0 尖锐特征边与单面边界边，避免圆柱/圆角等光滑曲面被内部 patch 边界线切割出条纹（与 CAD 着色显示一致）。
 - `GeometrySpec` 携带 `GeometryFidelity::brep()`、配置的 `RefinementMode` 和 `bounds`，经 `validate()` 后挂到 `IndexedFaceSetNode`；OCCT 的 Z-up 坐标在适配层转为渲染端 Y-up（`[x, z, -y]`）。
 
 `rc3d_engine_api::scene_presentation` 提供可复用、可序列化的 CAD 场景预设，替代导入示例中的私有补全逻辑：
@@ -327,7 +327,9 @@ match engine.submit_refinement_response(resp) {
 - `ScenePresentationConfig::cad_default()` 组合透视相机、三向平行光与中性哑光材质；`apply_scene_presentation(&mut graph, &config)` 仅在缺失时插入相机/灯光/材质。
 - `SceneCameraPreset`、`LightPreset`（Directional / Point / Spot / Hemisphere）、`MaterialPreset`、`HighContrastPreset` 均可按需覆盖并经 `validate()` 校验；`high_contrast` 负责补充缺失平行光并提升现有灯光/材质下限。
 
-`import_viewer` 直接支持 `file.step` / `file.stp`，`--step-deflection=<value>` 以 `StepDeflection::Absolute` 指定偏差，并通过上述场景预设 API 完成相机、灯光与材质补全。`--step-refine=off|sync|async`（默认 `off`）启用 STEP 屏幕空间重网格：`sync` 用 `bind_brep_shape` 共享 `Arc<StepRefinementSession>`，`async` 用 `bind_async` 加 `RefinementBridge` 将请求/响应投递给持有会话的 worker 线程；`--step-min-scale=<scale>` 配置最小偏差比例。
+桌面查看器 `copusv`（由 `import_viewer` 示例迁移而来）直接支持 `file.step` / `file.stp`，`--step-deflection=<value>` 以 `StepDeflection::Absolute` 指定偏差，并通过上述场景预设 API 完成相机、灯光与材质补全。`--step-refine=off|sync|async`（默认 `off`）启用 STEP 屏幕空间重网格：`sync` 用 `bind_brep_shape` 共享 `Arc<StepRefinementSession>`，`async` 用 `bind_async` 加 `RefinementBridge` 将请求/响应投递给持有会话的 worker 线程；`--step-min-scale=<scale>` 配置最小偏差比例。async worker 对同一 `spec_id` 只保留队列中最新请求，并用 Rayon 并行 `handle_request`，每帧最多向场景应用 8 个细化文档，避免整批重网格在单帧卡住主线程。`copusv` 的 `--step-angle` 默认沿用库/OCCT 的 `20` 度，不通过默认加密网格提高曲面圆度；曲面平滑由平滑顶点法线与抗锯齿完成。
+
+`copusv` 同时提供 Mayo 风格的查看与交互控制：拖放文件 / `Ctrl+O` 对话框 / `O` 运行时打开模型、`R` 重新加载、`F11` 全屏切换，`--display=shaded-edges|shaded|hidden-line|wireframe`、`--projection=ortho|persp`、标准视图（`F` 适配，`1`-`7` 前/后/顶/底/左/右/等轴测，`Q`/`E` 旋转，`+/-` 缩放）、`--grid` / `G` 网格、`--trihedron` / `T` 原点三轴、`--clip=xoy|yoz|zox`（`C`/`X`/`V` 开关/轴切换/翻转，`--clip-offset`、`--clip-hatch`、`--clip-no-cap`）带封盖剖切、`M` / `N` / `B` 距离/角度/半径/直径/包围盒拾取测量标注、`H`/`I`/`U` 隐藏/隔离/显示全部、`F12` 导出当前视图；内嵌面板（`View` / `Clip` / `Tree` 分页）同步显示并在选中项上提供包围盒尺寸、三角面与顶点统计。
 
 STEP 屏幕空间重网格复用同一套转换与运行时状态机，worker 不再自行计算偏差、去重边线或维护过期队列：
 
@@ -383,7 +385,7 @@ engine.geometry_refinement_mut().bind_brep_shape(ifs_node, spec_id, session);
 
 - 保留 authored 法线/UV/切线；`GeometryFidelity::imported_mesh(authored_normals)`。
 - OBJ `usemtl` 槽位转为连续 `GeometryPart`（`material_slot` 与 `face_id` 均为槽位号）。
-- 缺失法线按折痕角拆分；特征边来自焊接拓扑。
+- 缺失法线按折痕角拆分；特征边来自焊接拓扑，且特征边折痕角与法线折痕角保持一致（默认 60°），被平滑着色的刻面不会被叠加暗色网格线（低面数圆柱/球体等不会出现条纹）。
 - `refinement = Static`。
 
 ### 4.2 自定义网格管线

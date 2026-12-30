@@ -220,6 +220,7 @@ pub(crate) fn render_overlay_only_frame(
     renderer.frame.cached_projected_labels = cache_labels;
     renderer.gpu.flat_pool.flush(&renderer.queue);
     renderer.gpu.line_pool.flush(&renderer.queue);
+    renderer.gpu.section_line_pool.flush(&renderer.queue);
 
     renderer.encode_overlay_composite(&mut encoder, view);
     if let Some(depth_view) = depth_view.as_ref() {

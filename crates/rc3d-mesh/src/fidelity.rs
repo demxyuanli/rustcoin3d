@@ -8,28 +8,49 @@ pub use rc3d_core::fidelity::*;
 pub use rc3d_core::geometry_spec::*;
 
 use rc3d_core::math::Vec3;
-use std::collections::hash_map::DefaultHasher;
+use rc3d_core::utils::hash::FastHasher;
+use rayon::prelude::*;
 use std::hash::{Hash, Hasher};
 
 use crate::topology::TriangleMesh;
 
+fn hash_f32s(h: &mut FastHasher, values: &[f32]) {
+    let mut i = 0usize;
+    while i + 1 < values.len() {
+        let lo = values[i].to_bits() as u64;
+        let hi = values[i + 1].to_bits() as u64;
+        h.write_u64(lo | (hi << 32));
+        i += 2;
+    }
+    if i < values.len() {
+        h.write_u32(values[i].to_bits());
+    }
+}
+
 fn hash_mesh(mesh: &TriangleMesh, fidelity: &GeometryFidelity) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = FastHasher::default();
     fidelity.hash(&mut h);
     mesh.positions.len().hash(&mut h);
     for p in &mesh.positions {
-        p.x.to_bits().hash(&mut h);
-        p.y.to_bits().hash(&mut h);
-        p.z.to_bits().hash(&mut h);
+        hash_f32s(&mut h, &[p.x, p.y, p.z]);
     }
     mesh.normals.len().hash(&mut h);
     for n in &mesh.normals {
-        n.x.to_bits().hash(&mut h);
-        n.y.to_bits().hash(&mut h);
-        n.z.to_bits().hash(&mut h);
+        hash_f32s(&mut h, &[n.x, n.y, n.z]);
     }
-    mesh.tri_indices.hash(&mut h);
+    hash_u32s(&mut h, &mesh.tri_indices);
     h.finish()
+}
+
+fn hash_u32s(h: &mut FastHasher, values: &[u32]) {
+    let mut i = 0usize;
+    while i + 1 < values.len() {
+        h.write_u64((values[i] as u64) | ((values[i + 1] as u64) << 32));
+        i += 2;
+    }
+    if i < values.len() {
+        h.write_u32(values[i]);
+    }
 }
 
 /// Options controlling how a triangle mesh is converted into a data spec.
@@ -59,7 +80,7 @@ impl Default for MeshSpecOptions {
 
 fn geometry_vertices(vertices: &[[f32; 12]]) -> Vec<GeometryVertex> {
     vertices
-        .iter()
+        .par_iter()
         .map(|v| GeometryVertex {
             position: [v[0], v[1], v[2]],
             normal: [v[3], v[4], v[5]],
@@ -109,7 +130,7 @@ fn faceted_spec_vertices(mesh: &TriangleMesh) -> (Vec<GeometryVertex>, Vec<u32>)
 }
 
 fn spec_identity(mesh: &TriangleMesh, fidelity: &GeometryFidelity, options: &MeshSpecOptions) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = FastHasher::default();
     hash_mesh(mesh, fidelity).hash(&mut h);
     options.crease_angle_deg.to_bits().hash(&mut h);
     options.feature_crease_angle_deg.to_bits().hash(&mut h);
@@ -119,9 +140,7 @@ fn spec_identity(mesh: &TriangleMesh, fidelity: &GeometryFidelity, options: &Mes
                 1u8.hash(&mut h);
                 list.len().hash(&mut h);
                 for p in list {
-                    p[0].to_bits().hash(&mut h);
-                    p[1].to_bits().hash(&mut h);
-                    p[2].to_bits().hash(&mut h);
+                    hash_f32s(&mut h, p);
                 }
             }
             None => 0u8.hash(&mut h),
@@ -141,7 +160,9 @@ pub fn mesh_to_geometry_spec(
     options: &MeshSpecOptions,
 ) -> GeometrySpec {
     let mut owned_mesh;
-    let mesh = if mesh.tangents.len() != mesh.positions.len() {
+    let has_uv = mesh.texcoords.par_iter().any(|uv| uv[0] != 0.0 || uv[1] != 0.0);
+    let derive_creased_tangents = matches!(fidelity.normals, NormalSource::CreaseSplit) && !has_uv;
+    let mesh = if mesh.tangents.len() != mesh.positions.len() && !derive_creased_tangents {
         owned_mesh = mesh.clone();
         owned_mesh.compute_tangents();
         &owned_mesh

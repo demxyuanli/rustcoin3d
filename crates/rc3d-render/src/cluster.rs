@@ -2,6 +2,11 @@ use wgpu::util::DeviceExt;
 
 use rc3d_mesh::MeshletData;
 
+// Meshlet draws reuse the shared PBR pipeline (`Vertex::desc()` stride/layout),
+// so the compact meshlet vertex must have the exact same size and field order.
+const _: () =
+    assert!(std::mem::size_of::<rc3d_mesh::MeshletVertex>() == std::mem::size_of::<crate::vertex::Vertex>());
+
 pub struct ClusterSet {
     pub meshlet_buffer: wgpu::Buffer,
     pub bounds_buffer: wgpu::Buffer,

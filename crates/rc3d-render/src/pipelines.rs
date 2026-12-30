@@ -39,9 +39,9 @@ pub struct DepthModePipelines {
     pub edge_overlay_hidden: wgpu::RenderPipeline,
     /// Procedural fill for mesh / section-plane intersection (triangle mesh + plane-distance discard).
     pub section_cap_fill: wgpu::RenderPipeline,
-    /// Stencil prepass for section caps: marks cross-section interior (stencil=2)
-    /// by rendering complete (unclipped) front faces with depth NotEqual.
-    pub section_cap_stencil: wgpu::RenderPipeline,
+    /// Planar contour stencil pass: renders 2D fan triangles of one capping
+    /// group's cut contour with `Invert` parity into the stencil bit 0.
+    pub section_cap_contour: wgpu::RenderPipeline,
     /// WBOIT accumulate: PBR with MRT output (accum + revealage), additive + multiplicative blending.
     pub wboit_accum: wgpu::RenderPipeline,
 }
@@ -75,6 +75,10 @@ pub struct PipelineSet {
     pub grid_lines_forward: wgpu::RenderPipeline,
     /// Line list with depth-test (reverse-Z: Greater).
     pub grid_lines_reverse: wgpu::RenderPipeline,
+    /// World-space line list without depth test (gizmo and section handle overlays).
+    pub overlay_lines: wgpu::RenderPipeline,
+    /// World-space translucent triangle list without depth test (section widget fill).
+    pub overlay_triangles: wgpu::RenderPipeline,
     /// Triangle fill with depth-test for translucent reference planes (forward-Z: Less).
     pub reference_fill_forward: wgpu::RenderPipeline,
     /// Triangle fill with depth-test for translucent reference planes (reverse-Z: Greater).
@@ -160,10 +164,6 @@ impl PipelineSet {
         let section_cap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Section Cap Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/section_cap.wgsl").into()),
-        });
-        let section_cap_mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Section Cap Mesh Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/section_cap_mesh.wgsl").into()),
         });
         let line_aa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Line AA Shader"),
@@ -455,7 +455,6 @@ impl PipelineSet {
             pbr_shader,
             &flat_shader,
             &section_cap_shader,
-            &section_cap_mesh_shader,
             &line_aa_shader,
             1,
         );
@@ -469,7 +468,6 @@ impl PipelineSet {
             pbr_shader,
             &flat_shader,
             &section_cap_shader,
-            &section_cap_mesh_shader,
             &line_aa_shader,
             1,
         );
@@ -485,7 +483,6 @@ impl PipelineSet {
             pbr_shader,
             &flat_shader,
             &section_cap_shader,
-            &section_cap_mesh_shader,
             &line_aa_shader,
             1,
         );
@@ -499,7 +496,6 @@ impl PipelineSet {
             pbr_shader,
             &flat_shader,
             &section_cap_shader,
-            &section_cap_mesh_shader,
             &line_aa_shader,
             1,
         );
@@ -514,7 +510,6 @@ impl PipelineSet {
                 pbr_shader,
                 &flat_shader,
                 &section_cap_shader,
-                &section_cap_mesh_shader,
                 &line_aa_shader,
                 4,
             )
@@ -530,7 +525,6 @@ impl PipelineSet {
                 pbr_shader,
                 &flat_shader,
                 &section_cap_shader,
-                &section_cap_mesh_shader,
                 &line_aa_shader,
                 4,
             )
@@ -661,7 +655,7 @@ impl PipelineSet {
                 layout: Some(&flat_pll),
                 vertex: wgpu::VertexState {
                     module: &flat_shader,
-                    entry_point: Some("vs_line"),
+                    entry_point: Some("vs_line_overlay"),
                     buffers: &[Some(LineVertex::desc())],
                     compilation_options: Default::default(),
                 },
@@ -698,6 +692,73 @@ impl PipelineSet {
         };
         let grid_lines_forward = make_grid_pipeline("Grid lines (forward-Z)", wgpu::CompareFunction::Less);
         let grid_lines_reverse = make_grid_pipeline("Grid lines (reverse-Z)", wgpu::CompareFunction::Greater);
+        let overlay_lines = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Overlay lines (no depth)"),
+            layout: Some(&flat_pll),
+            vertex: wgpu::VertexState {
+                module: &flat_shader,
+                entry_point: Some("vs_line"),
+                buffers: &[Some(LineVertex::desc())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &flat_shader,
+                entry_point: Some("fs_line_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: viewport_border_ms,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let overlay_triangles = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Overlay triangles (no depth)"),
+            layout: Some(&flat_pll),
+            vertex: wgpu::VertexState {
+                module: &flat_shader,
+                entry_point: Some("vs_line"),
+                buffers: &[Some(LineVertex::desc())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &flat_shader,
+                entry_point: Some("fs_line_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: viewport_border_ms,
+            multiview_mask: None,
+            cache: None,
+        });
 
         let make_reference_fill_pipeline = |label: &str, cmp: wgpu::CompareFunction| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -705,7 +766,7 @@ impl PipelineSet {
                 layout: Some(&flat_pll),
                 vertex: wgpu::VertexState {
                     module: &flat_shader,
-                    entry_point: Some("vs_line"),
+                    entry_point: Some("vs_line_overlay"),
                     buffers: &[Some(LineVertex::desc())],
                     compilation_options: Default::default(),
                 },
@@ -878,6 +939,8 @@ impl PipelineSet {
             markup_lines_reverse,
             grid_lines_forward,
             grid_lines_reverse,
+            overlay_lines,
+            overlay_triangles,
             reference_fill_forward,
             reference_fill_reverse,
             world_label_bgl,

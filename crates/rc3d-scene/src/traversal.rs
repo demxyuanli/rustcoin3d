@@ -258,8 +258,30 @@ pub fn scene_traverse<V: SceneVisitor>(visitor: &mut V, graph: &SceneGraph, node
         NodeData::ExplodedView(ev) => {
             with_node_appearance(visitor, entry, |visitor| {
                 let base = visitor.model_matrix();
+                let inv = base.inverse();
                 for &child in &entry.children {
-                    visitor.set_model_matrix(base * Mat4::from_translation(ev.direction * ev.factor));
+                    // Radial explosion from `center` in the ExplodedView local
+                    // frame: each direct child moves proportionally to the
+                    // offset of its own bounds center. `direction` adds a
+                    // uniform bias (legacy directional explode).
+                    let radial = if ev.factor != 0.0 {
+                        let mut action = crate::get_bounding_box::GetBoundingBoxAction::new();
+                        action.set_model_matrix(base);
+                        scene_traverse(&mut action, graph, child);
+                        let bb = action.bounding_box;
+                        if bb.min.x <= bb.max.x
+                            && bb.min.y <= bb.max.y
+                            && bb.min.z <= bb.max.z
+                        {
+                            (inv.transform_point3(bb.center()) - ev.center) * ev.factor
+                        } else {
+                            Vec3::ZERO
+                        }
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let offset = ev.direction * ev.factor + radial;
+                    visitor.set_model_matrix(base * Mat4::from_translation(offset));
                     scene_traverse(visitor, graph, child);
                 }
                 visitor.set_model_matrix(base);

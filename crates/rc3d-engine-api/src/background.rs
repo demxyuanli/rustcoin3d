@@ -10,6 +10,23 @@ pub struct BackgroundSettings {
     pub bot_color: [f32; 4],
 }
 
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn srgb_linear_rgba(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
+    [
+        srgb_to_linear(r / 255.0),
+        srgb_to_linear(g / 255.0),
+        srgb_to_linear(b / 255.0),
+        a / 255.0,
+    ]
+}
+
 impl BackgroundSettings {
     /// Mayo classic viewport gradient (`#8094FF` top to `#FFFFFF` bottom).
     pub fn mayo_cad_gradient() -> Self {
@@ -29,17 +46,25 @@ impl BackgroundSettings {
     /// Background colors are drawn in linear light and encoded to sRGB on
     /// output, so the reference sRGB endpoints are converted to linear here.
     pub fn mayo_dark_gradient() -> Self {
-        fn srgb_to_linear(c: f32) -> f32 {
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        }
         let top_gray = srgb_to_linear(100.0 / 255.0);
         let bot_gray = srgb_to_linear(200.0 / 255.0);
         let top = [top_gray, top_gray, top_gray, 1.0];
         let bot = [bot_gray, bot_gray, bot_gray, 1.0];
+        Self {
+            mode: BgMode::VerticalGradient,
+            image_fit: ImageFit::Stretch,
+            image_path: None,
+            clear_color: top,
+            top_color: top,
+            bot_color: bot,
+        }
+    }
+
+    /// Light CAD viewport gradient (`#D7DFEB` top to `#F6F8FB` bottom) that keeps
+    /// dark reference grid lines and shaded models readable.
+    pub fn mayo_light_gradient() -> Self {
+        let top = srgb_linear_rgba(215.0, 223.0, 235.0, 255.0);
+        let bot = srgb_linear_rgba(246.0, 248.0, 251.0, 255.0);
         Self {
             mode: BgMode::VerticalGradient,
             image_fit: ImageFit::Stretch,

@@ -163,7 +163,6 @@ impl Renderer {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
-
         let mut shader_cache = ShaderVariantCache::new();
         let pipelines =
             PipelineSet::create(&device, config.format, &mut shader_cache, msaa_supported);
@@ -190,6 +189,7 @@ impl Renderer {
         let shadow_pool = GpuUniformPool::new_shadow_pool(&device, &pipelines.shadow_draw_bgl, 32768);
         let flat_pool = GpuUniformPool::new_flat(&device, 32768);
         let section_cap_pool = GpuUniformPool::new_section_cap(&device, &pipelines.flat_bgl, 16384);
+        let section_line_pool = GpuUniformPool::new_line(&device, &pipelines.flat_bgl, 4096);
         let line_pool = GpuUniformPool::new_line(&device, &pipelines.flat_bgl, 65536);
         let texture_cache = TextureCache::new(&device, &queue);
         let shadow_compare_sampler = shadow_pass::create_shadow_compare_sampler(&device);
@@ -209,7 +209,6 @@ impl Renderer {
             1,
         ));
         let post_fx_pipelines = post_processor::create_post_fx_pipelines(&device, config.format, wgpu::TextureFormat::Rgba16Float);
-
         let fx = create_fx_pipelines(&device, config.format);
         let upscale_pipeline = fx.upscale_pipeline;
         let upscale_bgl = fx.upscale_bgl;
@@ -326,6 +325,7 @@ impl Renderer {
             global_display_mode: DisplayMode::ShadedWithEdges,
             user_display_mode: DisplayMode::ShadedWithEdges,
             tier_wants_shadow: true,
+            shadow_override: None,
             tier_wants_edges: true,
             wireframe_overlay: false,
             grid_enabled: false,
@@ -347,12 +347,17 @@ impl Renderer {
             scene_input_static: false,
             cube_camera_probe_key: (0, u64::MAX),
             cube_camera_probes: Vec::new(),
+            section_contour_cache: crate::renderer::section_caps::SectionContourCache::default(),
             outline_width: 1.0,
             outline_color: [1.0, 0.5, 0.0, 1.0], // orange
             selection_fill_opacity: 0.22,
             selection_fill_color: [0.502, 0.784, 1.0, 1.0],
             feature_edge_color: [0.06, 0.07, 0.09, 1.0], // CAD near-black boundary edges
             feature_edge_width: 1.0,
+            section_contour_color: [0.06, 0.07, 0.09, 1.0],
+            section_contour_width: 1.0,
+            section_contours_enabled: true,
+            section_cap_use_object_material: false,
             wireframe_edge_color: [0.15, 0.25, 0.7, 1.0], // dark blue
             hidden_edge_color: [0.62, 0.64, 0.68, 1.0],
             hidden_line_fill_color: [0.14, 0.14, 0.15, 1.0],
@@ -365,6 +370,7 @@ impl Renderer {
             ghost_unselected: false,
             ghost_opacity: crate::render_action::GHOST_UNSELECTED_OPACITY,
             gizmo_line_batches: Vec::new(),
+            gizmo_triangle_batches: Vec::new(),
             dof_focus_distance: 5.0,
             dof_aperture: 2.0,
             screen_space_selection_outline: true,
@@ -441,6 +447,7 @@ impl Renderer {
                 shadow_pool,
                 flat_pool,
                 section_cap_pool,
+                section_line_pool,
                 line_pool,
                 gpu_meshes: GpuResourceManager::new(),
                 gpu_skinning_pass: None,

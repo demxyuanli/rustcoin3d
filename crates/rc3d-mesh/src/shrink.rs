@@ -4,7 +4,7 @@
 //! coefficient in `[0, 1]` and de-indexed so elements visually separate with
 //! visible gaps between boundaries.
 
-use std::collections::HashMap;
+use rc3d_core::utils::hash::FastHashMap;
 
 use rc3d_core::math::Vec3;
 
@@ -78,7 +78,7 @@ pub fn shrink_mesh(mesh: &TriangleMesh, shrink_coeff: f32) -> TriangleMesh {
         tri_indices: indices,
         faces: Vec::new(),
         edges: Vec::new(),
-        edge_map: HashMap::new(),
+        edge_map: FastHashMap::default(),
         tangents: if has_tangents {
             tangents
         } else {

@@ -5,6 +5,10 @@ use rc3d_scene::{NodeData, SceneGraph};
 use std::cell::Cell;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 
+pub use crate::camera_view::{
+    StandardView, ViewPreset, CAD_FRAME_MIN_RADIUS, CAD_VIEW_FIT_FACTOR,
+};
+
 /// Saved camera state for a bookmark slot.
 #[derive(Clone, Copy, Debug)]
 pub struct CameraBookmark {
@@ -29,134 +33,6 @@ struct FlyToState {
     elapsed: f32,
     duration: f32,
 }
-
-/// View orientation presets for industrial visualization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ViewPreset {
-    Top,
-    Bottom,
-    Front,
-    Back,
-    Right,
-    Left,
-    Iso,
-}
-
-impl ViewPreset {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "top" => Some(Self::Top),
-            "bottom" => Some(Self::Bottom),
-            "front" => Some(Self::Front),
-            "back" => Some(Self::Back),
-            "right" => Some(Self::Right),
-            "left" => Some(Self::Left),
-            "iso" | "isometric" => Some(Self::Iso),
-            _ => None,
-        }
-    }
-
-    pub fn yaw_pitch(&self) -> (f32, f32) {
-        match self {
-            Self::Top => (0.0, std::f32::consts::FRAC_PI_2),
-            Self::Bottom => (0.0, -std::f32::consts::FRAC_PI_2),
-            Self::Front => (0.0, 0.0),
-            Self::Back => (std::f32::consts::PI, 0.0),
-            Self::Right => (std::f32::consts::FRAC_PI_2, 0.0),
-            Self::Left => (-std::f32::consts::FRAC_PI_2, 0.0),
-            Self::Iso => (std::f32::consts::FRAC_PI_4, 0.615),
-        }
-    }
-
-    /// World up for `look_at` (Top/Bottom cannot use +Y — eye is on the Y axis).
-    pub fn up_vector(&self) -> Vec3 {
-        match self {
-            Self::Top | Self::Bottom => -Vec3::Z,
-            _ => Vec3::Y,
-        }
-    }
-}
-
-/// CAD standard view preset names (lowercase, as used by viewport tools and
-/// menus). Directions are expressed in render coordinates (Y up): the vector
-/// points from the framing target toward the eye and `up` is the camera up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StandardView {
-    Top,
-    Bottom,
-    Front,
-    Back,
-    Right,
-    Left,
-    Iso,
-}
-
-impl StandardView {
-    pub const ALL: [StandardView; 7] = [
-        StandardView::Top,
-        StandardView::Bottom,
-        StandardView::Front,
-        StandardView::Back,
-        StandardView::Left,
-        StandardView::Right,
-        StandardView::Iso,
-    ];
-
-    /// Parse a view name (case-insensitive, trimmed).
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "top" => Some(Self::Top),
-            "bottom" => Some(Self::Bottom),
-            "front" => Some(Self::Front),
-            "back" => Some(Self::Back),
-            "right" => Some(Self::Right),
-            "left" => Some(Self::Left),
-            "iso" | "isometric" => Some(Self::Iso),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Top => "top",
-            Self::Bottom => "bottom",
-            Self::Front => "front",
-            Self::Back => "back",
-            Self::Right => "right",
-            Self::Left => "left",
-            Self::Iso => "iso",
-        }
-    }
-
-    /// Unit direction from the target toward the eye.
-    pub fn direction(self) -> Vec3 {
-        match self {
-            Self::Top => Vec3::new(0.0, 1.0, 0.0),
-            Self::Bottom => Vec3::new(0.0, -1.0, 0.0),
-            Self::Front => Vec3::new(0.0, 0.0, 1.0),
-            Self::Back => Vec3::new(0.0, 0.0, -1.0),
-            Self::Left => Vec3::new(-1.0, 0.0, 0.0),
-            Self::Right => Vec3::new(1.0, 0.0, 0.0),
-            // OCCT V3d_XposYnegZpos (1, -1, 1) in Z-up coordinates maps to
-            // (1, 1, 1) under the STEP Z-up to render Y-up conversion.
-            Self::Iso => Vec3::new(1.0, 1.0, 1.0).normalize(),
-        }
-    }
-
-    /// Camera up vector for this view.
-    pub fn up(self) -> Vec3 {
-        match self {
-            Self::Top => Vec3::new(0.0, 0.0, -1.0),
-            Self::Bottom => Vec3::new(0.0, 0.0, 1.0),
-            _ => Vec3::Y,
-        }
-    }
-}
-
-/// CAD framing factor: camera distance = bounding-sphere radius * this factor.
-pub const CAD_VIEW_FIT_FACTOR: f32 = 2.4;
-/// Minimum bounding radius used when framing a degenerate/empty box.
-pub const CAD_FRAME_MIN_RADIUS: f32 = 0.25;
 
 /// Pitch clamp (radians) to keep the camera off the exact poles.
 const PITCH_LIMIT: f32 = 1.5;
@@ -196,6 +72,8 @@ pub struct CameraController {
     pub walk_mode: bool,
     /// Saved camera bookmarks (slots 0-8, keys 1-9).
     pub bookmarks: [Option<CameraBookmark>; 9],
+    /// Scene AABB used to keep near/far planes around the model while zooming.
+    clip_bounds: Option<Aabb>,
     /// Active fly-to animation state.
     fly_to: Option<FlyToState>,
     /// Pending orbit input (dx, dy in radians-scale) awaiting smoothing.
@@ -222,6 +100,7 @@ impl CameraController {
             panning: false,
             walk_mode: false,
             bookmarks: [None; 9],
+            clip_bounds: None,
             fly_to: None,
             pending_orbit: (0.0, 0.0),
             pending_pan: Vec3::ZERO,
@@ -389,7 +268,33 @@ impl CameraController {
         let size = aabb.size().length();
         self.distance = size / (fov_y * 0.5).sin();
         self.distance = self.distance.max(0.1);
+        self.set_clip_bounds(Some(aabb.clone()));
         self.position_changed.set(true);
+    }
+
+    /// Store the scene AABB used for zoom-stable near/far clipping.
+    pub fn set_clip_bounds(&mut self, bounds: Option<Aabb>) {
+        let unchanged = match (&self.clip_bounds, &bounds) {
+            (None, None) => true,
+            (Some(current), Some(next)) => current.min == next.min && current.max == next.max,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        self.clip_bounds = bounds;
+        self.position_changed.set(true);
+    }
+
+    /// Eye position and clip planes for the current orbit, fitted to the scene AABB.
+    pub fn fitted_view_camera(&self, orthographic: bool) -> (Vec3, f32, f32) {
+        crate::camera_clip::fitted_clip_camera(
+            self.eye_position(),
+            self.target,
+            self.distance,
+            self.clip_bounds.as_ref(),
+            orthographic,
+        )
     }
 
     /// Position the camera at `eye` looking at `target` with the given `up`.
@@ -425,6 +330,7 @@ impl CameraController {
             CAD_VIEW_FIT_FACTOR
         };
         self.distance = (radius * factor).max(0.5);
+        self.set_clip_bounds(Some(aabb.clone()));
         self.position_changed.set(true);
         self.distance
     }
@@ -459,6 +365,9 @@ impl CameraController {
         };
         let eye = center + view.direction() * distance;
         self.look_from(center, eye, view.up());
+        if let Some(bounds) = aabb {
+            self.set_clip_bounds(Some(bounds.clone()));
+        }
         self.distance
     }
 
@@ -526,6 +435,7 @@ impl CameraController {
             .max(0.5);
         self.look_from(center, center + dir * distance, up_hint);
         self.ortho_height_scale = ortho_height / distance;
+        self.set_clip_bounds(Some(aabb.clone()));
         ortho_height
     }
 
@@ -564,11 +474,13 @@ impl CameraController {
     /// Avoids touching the graph when the camera is already in sync, so the
     /// engine's static-frame fast path can skip redundant traversal.
     pub fn update_camera_node(&self, graph: &mut SceneGraph, camera_node: NodeId, aspect: f32) {
-        let eye = self.eye_position();
-        let orientation = Mat4::look_at_rh(eye, self.target, self.up);
-        let near = (self.distance * 0.001).max(0.01);
-        let far = (self.distance * 20.0).max(100.0);
         let ortho_height = self.distance * self.ortho_height_scale;
+        let orthographic = matches!(
+            graph.get(camera_node).map(|entry| &entry.data),
+            Some(NodeData::OrthographicCamera(_))
+        );
+        let (eye, near, far) = self.fitted_view_camera(orthographic);
+        let orientation = Mat4::look_at_rh(eye, self.target, self.up);
 
         let mut changed = false;
         let mut write = false;

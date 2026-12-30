@@ -106,8 +106,8 @@ let ids: Vec<NodeId> = graph.subtree_preorder_ids(root);
 
 | Variant | Struct | Parameters |
 |---------|--------|------------|
-| `PerspectiveCamera` | `PerspectiveCameraNode` | position, orientation, fov, near, far, aspect, reverse_depth |
-| `OrthographicCamera` | `OrthographicCameraNode` | position, orientation, height, near, far, aspect, reverse_depth |
+| `PerspectiveCamera` | `PerspectiveCameraNode` | position, orientation, fov, near, far, aspect, reverse_depth; runtime near/far follow the scene AABB |
+| `OrthographicCamera` | `OrthographicCameraNode` | position, orientation, height, near, far, aspect, reverse_depth; runtime near/far follow the scene AABB and the eye stays in front of that box while zooming |
 | `StereoCamera` | `StereoCameraNode` | base camera, IPD, convergence; `Engine` renders L/R eyes (SBS / top-bottom / anaglyph). IPD~0 = mono |
 | `CubeCamera` | `CubeCameraNode` | position, near, far, resolution, update_period, enabled — 6-face capture to local IBL |
 

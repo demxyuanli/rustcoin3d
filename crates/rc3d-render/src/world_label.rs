@@ -123,17 +123,24 @@ pub fn angle_dimension_label_basis(
     (tangent, bitangent)
 }
 
-/// Radial/diameter: in-plane bitangent matches arrow geometry (`dir x world Y`).
+/// Radial/diameter: keep the label upright in the plane containing world up
+/// so the text does not collapse edge-on when the measured span is horizontal.
 pub fn extent_label_basis(from: [f32; 3], to: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let tangent = normalize3(
         [to[0] - from[0], to[1] - from[1], to[2] - from[2]],
         [1.0, 0.0, 0.0],
     );
-    let perp = Vec3::from(tangent).cross(Vec3::Y);
-    let bitangent = if perp.length_squared() > 1e-12 {
-        perp.normalize().into()
+    let t = Vec3::from(tangent);
+    let up = Vec3::Y - t * t.y;
+    let bitangent = if up.length_squared() > 1e-8 {
+        up.normalize().into()
     } else {
-        [0.0, 0.0, 1.0]
+        let perp = t.cross(Vec3::Z);
+        if perp.length_squared() > 1e-8 {
+            perp.normalize().into()
+        } else {
+            [1.0, 0.0, 0.0]
+        }
     };
     (tangent, bitangent)
 }

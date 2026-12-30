@@ -1,3 +1,4 @@
+use bytemuck::Zeroable;
 use slotmap::new_key_type;
 use wgpu::util::DeviceExt;
 
@@ -62,16 +63,60 @@ impl GpuResourceManager {
         if edge_positions.is_empty() {
             return (None, 0);
         }
-        let line_verts: Vec<LineVertex> = edge_positions
-            .iter()
-            .map(|&p| LineVertex { position: p })
-            .collect();
-        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let required_bytes = (edge_positions.len() as u64)
+            .saturating_mul(std::mem::size_of::<LineVertex>() as u64);
+        if required_bytes > device.limits().max_buffer_size {
+            log::warn!(
+                "Skipping {label}: {required_bytes} bytes exceeds device max buffer size {}",
+                device.limits().max_buffer_size
+            );
+            return (None, 0);
+        }
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
-            contents: bytemuck::cast_slice(&line_verts),
-            usage: wgpu::BufferUsages::VERTEX,
+            size: required_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
         });
-        (Some(buf), line_verts.len() as u32)
+        {
+            let mut mapping = buf
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("map edge vertex buffer");
+            mapping
+                .slice(..)
+                .copy_from_slice(bytemuck::cast_slice(edge_positions));
+        }
+        buf.unmap();
+        (Some(buf), edge_positions.len() as u32)
+    }
+
+    fn fill_expanded_segment(seg: &[[f32; 3]], dst: &mut [LineVertexExpanded]) {
+        let a = seg[0];
+        let b = seg[1];
+        // Triangle 1: (A,side=-1), (B,side=-1), (A,side=+1)
+        dst[0] = LineVertexExpanded { position: a, partner: b, side: -1.0, end: 0.0 };
+        dst[1] = LineVertexExpanded { position: b, partner: a, side: -1.0, end: 1.0 };
+        dst[2] = LineVertexExpanded { position: a, partner: b, side:  1.0, end: 0.0 };
+        // Triangle 2: (B,side=-1), (B,side=+1), (A,side=+1)
+        dst[3] = LineVertexExpanded { position: b, partner: a, side: -1.0, end: 1.0 };
+        dst[4] = LineVertexExpanded { position: b, partner: a, side:  1.0, end: 1.0 };
+        dst[5] = LineVertexExpanded { position: a, partner: b, side:  1.0, end: 0.0 };
+    }
+
+    fn fill_expanded_vertices(edge_positions: &[[f32; 3]], dst: &mut [LineVertexExpanded]) {
+        const PARALLEL_SEGMENTS: usize = 32_768;
+        let segments = dst.len() / 6;
+        if segments >= PARALLEL_SEGMENTS {
+            use rayon::prelude::*;
+            dst.par_chunks_exact_mut(6)
+                .zip(edge_positions.par_chunks_exact(2))
+                .for_each(|(out, seg)| Self::fill_expanded_segment(seg, out));
+        } else {
+            for (out, seg) in dst.chunks_exact_mut(6).zip(edge_positions.chunks_exact(2)) {
+                Self::fill_expanded_segment(seg, out);
+            }
+        }
     }
 
     /// Expand segment pairs into 6 quad vertices per segment for the AA line pipeline.
@@ -80,19 +125,9 @@ impl GpuResourceManager {
             return Vec::new();
         }
         let segments = edge_positions.len() / 2;
-        let mut verts: Vec<LineVertexExpanded> = Vec::with_capacity(segments * 6);
-        for seg in edge_positions.chunks_exact(2) {
-            let a = seg[0];
-            let b = seg[1];
-            // Triangle 1: (A,side=-1), (B,side=-1), (A,side=+1)
-            verts.push(LineVertexExpanded { position: a, partner: b, side: -1.0, end: 0.0 });
-            verts.push(LineVertexExpanded { position: b, partner: a, side: -1.0, end: 1.0 });
-            verts.push(LineVertexExpanded { position: a, partner: b, side:  1.0, end: 0.0 });
-            // Triangle 2: (B,side=-1), (B,side=+1), (A,side=+1)
-            verts.push(LineVertexExpanded { position: b, partner: a, side: -1.0, end: 1.0 });
-            verts.push(LineVertexExpanded { position: b, partner: a, side:  1.0, end: 1.0 });
-            verts.push(LineVertexExpanded { position: a, partner: b, side:  1.0, end: 0.0 });
-        }
+        let mut verts: Vec<LineVertexExpanded> =
+            vec![LineVertexExpanded::zeroed(); segments * 6];
+        Self::fill_expanded_vertices(edge_positions, &mut verts);
         verts
     }
 
@@ -104,6 +139,20 @@ impl GpuResourceManager {
         label: &'static str,
         edge_positions: &[[f32; 3]],
     ) -> (Option<wgpu::Buffer>, u32) {
+        if edge_positions.len() < 2 {
+            return (None, 0);
+        }
+        let segments = (edge_positions.len() / 2) as u64;
+        let vertex_count = segments
+            .saturating_mul(6)
+            .saturating_mul(std::mem::size_of::<LineVertexExpanded>() as u64);
+        if vertex_count > device.limits().max_buffer_size {
+            log::warn!(
+                "Skipping {label}: {vertex_count} bytes exceeds device max buffer size {} (segments={segments})",
+                device.limits().max_buffer_size
+            );
+            return (None, 0);
+        }
         let verts = Self::expand_edge_vertices(edge_positions);
         if verts.is_empty() {
             return (None, 0);

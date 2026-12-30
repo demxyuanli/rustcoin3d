@@ -10,12 +10,12 @@
 //! No renderer code holds a reference to a geometry engine or provider object.
 
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
 use crate::fidelity::{EdgeSource, FidelityPolicy, GeometryFidelity};
 use crate::math::{Mat4, Vec3};
+use crate::utils::hash::FastHasher;
 use crate::Aabb;
 
 /// Serialization/schema version of [`GeometrySpec`].
@@ -325,6 +325,37 @@ impl Default for GeometrySpec {
     }
 }
 
+fn hash_f32s(h: &mut FastHasher, values: &[f32]) {
+    let mut i = 0usize;
+    while i + 1 < values.len() {
+        let lo = values[i].to_bits() as u64;
+        let hi = values[i + 1].to_bits() as u64;
+        h.write_u64(lo | (hi << 32));
+        i += 2;
+    }
+    if i < values.len() {
+        h.write_u32(values[i].to_bits());
+    }
+}
+
+fn hash_vertex(h: &mut FastHasher, v: &GeometryVertex) {
+    hash_f32s(h, &v.position);
+    hash_f32s(h, &v.normal);
+    hash_f32s(h, &v.texcoord);
+    hash_f32s(h, &v.tangent);
+}
+
+fn hash_u32s(h: &mut FastHasher, values: &[u32]) {
+    let mut i = 0usize;
+    while i + 1 < values.len() {
+        h.write_u64((values[i] as u64) | ((values[i + 1] as u64) << 32));
+        i += 2;
+    }
+    if i < values.len() {
+        h.write_u32(values[i]);
+    }
+}
+
 impl GeometrySpec {
     /// Build a new document with the current schema version.
     pub fn new(spec_id: u64, source_revision: u64, fidelity: GeometryFidelity) -> Self {
@@ -480,27 +511,19 @@ impl GeometrySpec {
     /// Hash of every field that affects rendering; used together with
     /// `spec_id/source_revision` for cache identity and staleness checks.
     pub fn content_hash(&self) -> u64 {
-        let mut h = DefaultHasher::new();
+        let mut h = FastHasher::default();
         self.schema_version.hash(&mut h);
         self.fidelity.hash(&mut h);
         self.refinement.hash(&mut h);
-        self.bounds.min.iter().chain(self.bounds.max.iter()).for_each(|c| {
-            c.to_bits().hash(&mut h);
-        });
+        hash_f32s(&mut h, &self.bounds.min);
+        hash_f32s(&mut h, &self.bounds.max);
         for v in &self.vertices {
-            for c in v.position.iter().chain(v.normal.iter()) {
-                c.to_bits().hash(&mut h);
-            }
-            for c in v.texcoord.iter().chain(v.tangent.iter()) {
-                c.to_bits().hash(&mut h);
-            }
+            hash_vertex(&mut h, v);
         }
         for color in &self.nodal_colors {
-            for c in color {
-                c.to_bits().hash(&mut h);
-            }
+            hash_f32s(&mut h, color);
         }
-        self.indices.hash(&mut h);
+        hash_u32s(&mut h, &self.indices);
         for part in &self.parts {
             part.index_start.hash(&mut h);
             part.index_count.hash(&mut h);
@@ -512,9 +535,7 @@ impl GeometrySpec {
             set.source.hash(&mut h);
             set.positions.len().hash(&mut h);
             for p in &set.positions {
-                for c in p {
-                    c.to_bits().hash(&mut h);
-                }
+                hash_f32s(&mut h, p);
             }
         }
         h.finish()
@@ -696,7 +717,7 @@ impl GeometrySpecRequest {
     /// Stable hash of the view-dependent part, quantized so tiny camera jitter
     /// does not invalidate refined geometry.
     pub fn view_key(&self) -> u64 {
-        let mut h = DefaultHasher::new();
+        let mut h = FastHasher::default();
         let q = 1.0e-4f32;
         for v in self.mvp.to_cols_array() {
             ((v / q).round() as i64).hash(&mut h);

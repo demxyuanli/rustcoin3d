@@ -252,6 +252,12 @@ pub struct LineUniforms {
     pub color: [f32; 4],
     /// (half_width_px, aa_px, viewport_w, viewport_h)
     pub line_params: [f32; 4],
+    /// Model matrix used to reconstruct world positions for clip-plane tests.
+    pub model: [[f32; 4]; 4],
+    /// Clip planes matching the solid pass (up to 6 planes).
+    pub clip_planes: [[f32; 4]; 6],
+    /// x = clip plane count, yzw unused.
+    pub clip_count: [f32; 4],
 }
 
 /// Uniforms for procedural section-cap fill (full-screen triangle + ray-plane intersection).
@@ -261,6 +267,9 @@ pub struct SectionCapUniforms {
     pub clip_to_world: [[f32; 4]; 4],
     pub color: [f32; 4],
     pub plane: [f32; 4],
-    /// x = minimum world-space half-thickness; yzw unused.
+    /// x = signed depth-bias applied to frag_depth (+ forward-Z, - reversed-Z); yzw unused.
     pub params: [f32; 4],
+    pub hatch_color: [f32; 4],
+    pub hatch_params: [f32; 4],
+    pub hatch_extra: [f32; 4],
 }

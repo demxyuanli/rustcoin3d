@@ -96,7 +96,7 @@ struct MaterialUniform {  // 48 bytes
 | `volume_raymarch.wgsl` | 3D volume raymarching. Samples 3D texture with transfer function. |
 | `point_cloud.wgsl` | Large-scale point cloud vertex shader. Reads from octree tile buffer. |
 | `reflection_plane.wgsl` | Planar reflection rendering. Renders mirrored geometry to reflection texture. |
-| `section_cap.wgsl` | Section plane cap rendering. Renders colored triangle caps where geometry is clipped. |
+| `section_cap.wgsl` | Planar section cap fill: fullscreen triangle masked by the 1-bit stencil parity of one closed capping group (OCCT `GL_INVERT` rule; nested void shells cancel, cavities stay open), per-pixel ray/plane intersection for true cap depth (biased by signed `params.x` away from the camera so coplanar contour lines win the depth test), procedural 45-degree hatch lines. Cap color is the per-part albedo when `set_section_cap_object_material(true)` or the uniform `SectionCapStyle::color` otherwise; hatch lines darken the part color in object-material mode. Cut-boundary contour lines reuse `line_aa.wgsl` via `edge_overlay_aa`, with expanded vertices generated from CPU mesh/plane intersections (world-AABB prefiltered, exact-bit deduplicated). |
 
 ## 8. Selection & Outlines
 

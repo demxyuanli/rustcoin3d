@@ -12,6 +12,15 @@ type PreRenderHook = Box<dyn FnMut(&mut Renderer)>;
 type PickCallback = Box<dyn FnMut(&mut SceneGraph, NodeId, Vec3)>;
 type PickHitCallback = Box<dyn FnMut(&mut SceneGraph, &rc3d_actions::PickHit)>;
 type PanelMouseHook = Box<dyn Fn(f32, f32, u32, u32) -> bool>;
+type PanelPointerHook = Box<dyn Fn(OverlayPointerPhase, f32, f32, u32, u32) -> bool>;
+
+/// Pointer phase passed to [`Engine::panel_overlay_pointer_hook`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayPointerPhase {
+    Press,
+    Move,
+    Release,
+}
 
 use crate::background::BackgroundSettings;
 use crate::camera::CameraController;
@@ -108,6 +117,12 @@ pub struct Engine {
     /// a redraw after handling the click.
     pub panel_overlay_mouse_hook: Option<PanelMouseHook>,
 
+    /// Optional pointer hook for HUD overlay and interactive viewport-handle
+    /// drags (sliders, section-plane widget). Called on left-button press,
+    /// cursor move, and left-button release. Return `true` to consume the
+    /// pointer event (suppressing camera orbit and scene picking).
+    pub panel_overlay_pointer_hook: Option<PanelPointerHook>,
+
     /// Nodes hidden from rendering (e.g. via editor Hide command).
     pub hidden_nodes: HashSet<NodeId>,
 
@@ -123,6 +138,8 @@ pub struct Engine {
 
     /// Extra overlay line batches (section-plane widget, etc.) drawn with the gizmo.
     pub overlay_line_batches: Vec<(Vec<rc3d_render::LineVertex>, [f32; 4])>,
+    /// Extra translucent overlay triangle batches (section-plane fill) drawn under overlay lines.
+    pub overlay_triangle_batches: Vec<(Vec<rc3d_render::LineVertex>, [f32; 4])>,
 
     /// Shared pointer / modifier / click-vs-drag state for [`Self::handle_window_event`].
     pub input: crate::input_state::InputState,
@@ -147,6 +164,8 @@ pub struct Engine {
     /// Cache for whether the current scene graph contains a camera node:
     /// (graph ptr, graph state revision, has_camera).
     camera_node_cache: Option<(usize, u64, bool)>,
+    /// Cache key for scene AABB used as camera clip bounds.
+    clip_bounds_key: Option<(usize, u64)>,
     stereo_eyes_cache: Option<(
         rc3d_scene::node_data::StereoMode,
         Vec<rc3d_render::viewport::QuadViewEye>,
@@ -187,11 +206,13 @@ impl Engine {
             pick_mode: rc3d_actions::PickMode::Node,
             panel_overlay_key_hook: None,
             panel_overlay_mouse_hook: None,
+            panel_overlay_pointer_hook: None,
             hidden_nodes: HashSet::new(),
             camera_relative_lights: Vec::new(),
             visual_styles: VisualStyleLibrary::builtin(),
             gizmo: Gizmo::new(),
             overlay_line_batches: Vec::new(),
+            overlay_triangle_batches: Vec::new(),
             input: {
                 let s = window.inner_size();
                 crate::input_state::InputState {
@@ -218,6 +239,7 @@ impl Engine {
             last_traversal_collector_cache_rev: u64::MAX,
             stereo_eyes_key: (0, u64::MAX, 0, 0),
             camera_node_cache: None,
+            clip_bounds_key: None,
             stereo_eyes_cache: None,
             last_lod_camera_pos: Vec3::new(f32::NAN, f32::NAN, f32::NAN),
             last_gizmo_sync_key: (0, u64::MAX),
@@ -357,6 +379,7 @@ impl Engine {
     pub fn load_scene(&mut self, graph: SceneGraph) {
         self.world.graph = graph;
         self.camera_node_cache = None;
+        self.clip_bounds_key = None;
         self.geometry_refinement.clear();
         self.refinement_bridge = None;
         crate::import::resolve_file_nodes(&mut self.world.graph);

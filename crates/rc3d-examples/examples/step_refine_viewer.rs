@@ -7,11 +7,14 @@
 //!
 //! Usage: cargo run -p rc3d-examples --example step_refine_viewer -- <file.step|file.stp> [--step-deflection=<value>] [--step-min-scale=<scale>] [--high-contrast=on|off]
 
+use std::collections::HashMap;
 use std::env;
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+use rayon::prelude::*;
 
 use rc3d_actions::{fit_camera_to_scene, CameraFitConfig};
 use rc3d_core::geometry_spec::{
@@ -71,8 +74,11 @@ impl StepRefineApp {
         }
 
         let mut responses = Vec::new();
-        while let Ok(response) = self.response_rx.try_recv() {
-            responses.push(response);
+        while responses.len() < MAX_REFINE_RESPONSES_PER_FRAME {
+            match self.response_rx.try_recv() {
+                Ok(response) => responses.push(response),
+                Err(_) => break,
+            }
         }
         for response in responses {
             let outcome = engine.submit_refinement_response(response);
@@ -356,21 +362,27 @@ fn main() {
     let worker_handle = std::thread::Builder::new()
         .name("step-refine-worker".to_string())
         .spawn(move || {
-            while let Ok(request) = request_rx.recv() {
-                match session.handle_request(&request) {
-                    Ok(response) => {
-                        if response_tx.send(response).is_err() {
-                            break;
+            let response_tx = Mutex::new(response_tx);
+            while let Ok(first) = request_rx.recv() {
+                let batch = drain_latest_refine_requests(first, &request_rx);
+                batch.into_par_iter().for_each(|request| {
+                    let request_id = request.request_id;
+                    let spec_id = request.spec_id;
+                    match session.handle_request(&request) {
+                        Ok(response) => {
+                            if let Ok(tx) = response_tx.lock() {
+                                let _ = tx.send(response);
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "worker refinement failed for request {} (spec {}): {err}",
+                                request_id,
+                                spec_id
+                            );
                         }
                     }
-                    Err(err) => {
-                        log::warn!(
-                            "worker refinement failed for request {} (spec {}): {err}",
-                            request.request_id,
-                            request.spec_id
-                        );
-                    }
-                }
+                });
             }
         })
         .expect("spawn step refinement worker");
@@ -430,4 +442,26 @@ fn parse_high_contrast(args: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Upper bound of refined documents applied to the scene per frame.
+const MAX_REFINE_RESPONSES_PER_FRAME: usize = 8;
+
+/// Keep only the newest queued request for each `spec_id` so a camera move
+/// does not wait behind an obsolete full-scene remesh batch.
+fn drain_latest_refine_requests(
+    first: GeometrySpecRequestDocument,
+    request_rx: &Receiver<GeometrySpecRequestDocument>,
+) -> Vec<GeometrySpecRequestDocument> {
+    let mut latest = HashMap::new();
+    latest.insert(first.spec_id, first);
+    loop {
+        match request_rx.try_recv() {
+            Ok(request) => {
+                latest.insert(request.spec_id, request);
+            }
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    latest.into_values().collect()
 }

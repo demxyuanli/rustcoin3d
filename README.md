@@ -40,8 +40,11 @@ cargo run -p rc3d-studio
 # Build all examples
 cargo build -p rc3d-examples --examples
 
-# Import and view a 3D file
-cargo run -p rc3d-examples --example import_viewer -- model.stl
+# Desktop 3D geometry viewer (Mayo-style): menu bar, toolbar, right control panel,
+# model tree, status bar and centered loading/help dialogs; drag-drop or Ctrl+O to open.
+# Shortcuts: F fit, 1-7 views, Q/E turn, D display mode, P projection, G grid, T trihedron,
+# C/X/V clip with 3D drag handle, M/N/B measurement, H/I/U visibility
+cargo run -p copusv -- model.stl
 
 # Stress test with adaptive quality
 cargo run -p rc3d-examples --example adaptive_stress_test
@@ -70,8 +73,9 @@ crates/
 ├── rc3d-pdf/        — 3D PDF export (U3D)
 ├── rc3d-engine-api/ — Engine facade (window, camera, render, compositor)
 ├── rc3d-editor/     — Editor library (keymap, commands, apply, Fluent UI)
-├── rc3d-examples/   — Demo applications (51 examples)
+├── rc3d-examples/   — Demo applications (examples)
 ├── rc3d-studio/     — Desktop editor host (workspaces, i18n, case library)
+├── copusv/          — Desktop 3D geometry model viewer (Mayo-style)
 └── rc3d-cli-editor/ — Terminal-based editor
 ```
 
@@ -180,7 +184,7 @@ fn main() {
 | Rendering | `pbr_scene`, `pbr_materials`, `pbr_variant_viewer`, `render_features`, `render_effects`, `material_variants`, `instancing`, `wboit_demo` |
 | Lighting | `area_light`, `light_linking`, `shadow_demo`, `reflection` |
 | Camera | `stereo_camera`, `walk_camera` |
-| Import | `import_viewer` |
+| Import | desktop viewer in the `copusv` crate |
 | Animation | `animation_demo`, `animation_control_panel`, `blend_animation` |
 | Editors | `selection_set`, `picking`, `markup_dimensions`, `annotation_edit` |
 | Engines | `engines_demo`, `scripted_scene` |

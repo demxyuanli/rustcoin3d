@@ -24,6 +24,7 @@ impl super::Renderer {
         self.gpu.flat_pool.reset();
         self.gpu.line_pool.reset();
         self.gpu.section_cap_pool.reset();
+        self.gpu.section_line_pool.reset();
         if let Some(ref mut pool) = self.gpu.assets.mesh_pool {
             pool.begin_frame();
         }
@@ -36,10 +37,19 @@ impl super::Renderer {
     ) -> Vec<Option<MeshId>> {
         let mesh_upload_start = std::time::Instant::now();
         let mut mesh_handles: Vec<Option<crate::gpu_resource::MeshId>> = Vec::with_capacity(visible.len());
+        let wire_overlay_bit = mix_mesh_key(0x5749_5245_4652_414D);
         for dc in visible {
+            let wants_wireframe_edges = self.wireframe_overlay
+                || dc.appearance().wants_full_edges();
+            let wire_edges: &[[f32; 3]] = if wants_wireframe_edges {
+                &dc.wireframe_edge_positions
+            } else {
+                &[]
+            };
+            let wire_key_bit = if wants_wireframe_edges { wire_overlay_bit } else { 0 };
             let handle = if dc.vertices.is_empty() {
                 if let Some(md) = dc.meshlet_data.as_ref() {
-                    let ptr = Arc::as_ptr(md) as u64;
+                    let ptr = mix_mesh_key(Arc::as_ptr(md) as u64) ^ wire_key_bit;
                     if let Some(mesh_id) = self.gpu.assets.mesh_touch(&ptr, self.frame.frame_counter) {
                         Some(mesh_id)
                     } else {
@@ -59,7 +69,7 @@ impl super::Renderer {
                             &verts,
                             Some(&md.indices),
                             &dc.edge_positions,
-                            &dc.wireframe_edge_positions,
+                            wire_edges,
                         );
                         self.gpu.assets.mesh_insert(ptr, mesh_id, self.frame.frame_counter, Some(&mut self.gpu.gpu_meshes));
                         Some(mesh_id)
@@ -77,9 +87,9 @@ impl super::Renderer {
                     p ^ i
                 });
                 let hash = if let Some(ref skin) = dc.skinning {
-                    base_hash ^ mix_mesh_key(Arc::as_ptr(skin) as u64).rotate_left(16)
+                    base_hash ^ mix_mesh_key(Arc::as_ptr(skin) as u64).rotate_left(16) ^ wire_key_bit
                 } else {
-                    base_hash
+                    base_hash ^ wire_key_bit
                 };
                 if let Some(mesh_id) = self.gpu.assets.mesh_touch(&hash, self.frame.frame_counter) {
                     Some(mesh_id)
@@ -98,7 +108,7 @@ impl super::Renderer {
                                 &dc.vertices,
                                 dc.indices.as_ref().map(|a| a.as_slice()),
                                 &dc.edge_positions,
-                                &dc.wireframe_edge_positions,
+                                wire_edges,
                             );
                             self.gpu.assets.mesh_insert(hash, mesh_id, self.frame.frame_counter, Some(&mut self.gpu.gpu_meshes));
                             Some(mesh_id)
@@ -127,7 +137,7 @@ impl super::Renderer {
                                 verts.len() as u32,
                                 dc.indices.as_ref().map(|a| a.as_slice()),
                                 &dc.edge_positions,
-                                &dc.wireframe_edge_positions,
+                                wire_edges,
                             );
                             self.gpu.skinned_mesh_resources.insert(mesh_id, resources);
                             self.gpu.assets.mesh_insert(hash, mesh_id, self.frame.frame_counter, Some(&mut self.gpu.gpu_meshes));
@@ -139,7 +149,7 @@ impl super::Renderer {
                             &dc.vertices,
                             dc.indices.as_ref().map(|a| a.as_slice()),
                             &dc.edge_positions,
-                            &dc.wireframe_edge_positions,
+                            wire_edges,
                         );
                         self.gpu.assets.mesh_insert(hash, mesh_id, self.frame.frame_counter, Some(&mut self.gpu.gpu_meshes));
                         Some(mesh_id)

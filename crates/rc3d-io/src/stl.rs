@@ -1,6 +1,8 @@
 use std::io;
 use std::path::Path;
-use std::collections::HashMap;
+
+use rayon::prelude::*;
+use rc3d_core::utils::hash::FastHashMap;
 
 use rc3d_core::math::Vec3;
 use rc3d_scene::{NodeData, SceneGraph};
@@ -21,13 +23,153 @@ pub enum StlError {
 }
 
 pub fn parse_stl_file(path: &Path) -> Result<SceneGraph, StlError> {
+    parse_stl_file_with_progress(path, &|_, _| {})
+}
+
+pub fn parse_stl_file_with_progress(
+    path: &Path,
+    progress: crate::ImportProgress<'_>,
+) -> Result<SceneGraph, StlError> {
+    progress(0.02, "Reading STL");
     let data = std::fs::read(path)?;
-    parse_stl(&data)
+    progress(0.12, "Parsing STL");
+    parse_stl_with_progress(&data, progress)
 }
 
 pub fn parse_stl(data: &[u8]) -> Result<SceneGraph, StlError> {
+    parse_stl_with_progress(data, &|_, _| {})
+}
+
+fn parse_stl_with_progress(
+    data: &[u8],
+    progress: crate::ImportProgress<'_>,
+) -> Result<SceneGraph, StlError> {
+    if is_likely_binary(data) {
+        return parse_stl_binary_scene(data, progress);
+    }
+    progress(0.2, "Parsing STL text");
     let triangles = parse_stl_triangles(data)?;
-    Ok(triangles_to_scene(&triangles))
+    progress(0.6, "Welding STL");
+    Ok(triangles_to_scene_with_progress(&triangles, progress))
+}
+
+fn parse_stl_binary_scene(
+    data: &[u8],
+    progress: crate::ImportProgress<'_>,
+) -> Result<SceneGraph, StlError> {
+    if data.len() < 84 {
+        return Err(StlError::InvalidBinary("file too short".into()));
+    }
+    let count = u32::from_le_bytes([data[80], data[81], data[82], data[83]]) as usize;
+    let body_len = count
+        .checked_mul(50)
+        .and_then(|n| n.checked_add(84))
+        .ok_or_else(|| StlError::InvalidBinary("truncated data".into()))?;
+    if data.len() < body_len {
+        return Err(StlError::InvalidBinary("truncated data".into()));
+    }
+    let body = &data[84..body_len];
+
+    struct ChunkWeld {
+        points: Vec<[f32; 3]>,
+        local_indices: Vec<u32>,
+    }
+    const TRIS_PER_CHUNK: usize = 16384;
+    let chunk_bytes = TRIS_PER_CHUNK * 50;
+    progress(0.18, "Welding STL");
+    let welded: Vec<ChunkWeld> = body
+        .par_chunks(chunk_bytes)
+        .map(|chunk| {
+            let tri_count = chunk.len() / 50;
+            let mut remap: FastHashMap<[u32; 3], u32> =
+                FastHashMap::with_capacity_and_hasher(tri_count * 2, Default::default());
+            let mut points: Vec<[f32; 3]> = Vec::with_capacity(tri_count * 2);
+            let mut local_indices: Vec<u32> = Vec::with_capacity(tri_count * 3);
+            for record in chunk.chunks_exact(50) {
+                for corner in 0..3 {
+                    let o = 12 + corner * 12;
+                    let v = [
+                        f32::from_le_bytes([record[o], record[o + 1], record[o + 2], record[o + 3]]),
+                        f32::from_le_bytes([record[o + 4], record[o + 5], record[o + 6], record[o + 7]]),
+                        f32::from_le_bytes([record[o + 8], record[o + 9], record[o + 10], record[o + 11]]),
+                    ];
+                    let key = rc3d_core::utils::hash::f32x3_to_bits(v);
+                    let idx = match remap.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let i = points.len() as u32;
+                            points.push(v);
+                            e.insert(i);
+                            i
+                        }
+                    };
+                    local_indices.push(idx);
+                }
+            }
+            ChunkWeld {
+                points,
+                local_indices,
+            }
+        })
+        .collect();
+    progress(0.55, "Merging STL");
+    let mut concat: Vec<[f32; 3]> = Vec::new();
+    let mut offsets: Vec<usize> = Vec::with_capacity(welded.len());
+    for chunk in &welded {
+        offsets.push(concat.len());
+        concat.extend_from_slice(&chunk.points);
+    }
+    let mut order: Vec<u32> = (0..concat.len() as u32).collect();
+    order.par_sort_unstable_by_key(|&i| rc3d_core::utils::hash::f32x3_to_bits(concat[i as usize]));
+    let mut concat_to_global = vec![0u32; concat.len()];
+    let mut points: Vec<Vec3> = Vec::with_capacity(concat.len());
+    let mut i = 0usize;
+    while i < order.len() {
+        let src = order[i] as usize;
+        let key = rc3d_core::utils::hash::f32x3_to_bits(concat[src]);
+        let gid = points.len() as u32;
+        points.push(Vec3::from(concat[src]));
+        let mut j = i;
+        while j < order.len() {
+            let idx = order[j] as usize;
+            if rc3d_core::utils::hash::f32x3_to_bits(concat[idx]) != key {
+                break;
+            }
+            concat_to_global[idx] = gid;
+            j += 1;
+        }
+        i = j;
+    }
+    let mut tri_indices = vec![0u32; count * 3];
+    let mut cursor = 0usize;
+    for (ci, chunk) in welded.iter().enumerate() {
+        let base = offsets[ci];
+        for tri in chunk.local_indices.chunks_exact(3) {
+            if cursor + 2 >= tri_indices.len() {
+                break;
+            }
+            tri_indices[cursor] = concat_to_global[base + tri[0] as usize];
+            tri_indices[cursor + 1] = concat_to_global[base + tri[1] as usize];
+            tri_indices[cursor + 2] = concat_to_global[base + tri[2] as usize];
+            cursor += 3;
+        }
+    }
+    tri_indices.truncate(cursor);
+    let tri_count = tri_indices.len() / 3;
+    let mut coord_index = vec![0i32; tri_count * 4];
+    coord_index
+        .par_chunks_exact_mut(4)
+        .zip(tri_indices.par_chunks_exact(3))
+        .for_each(|(dst, tri)| {
+            dst[0] = tri[0] as i32;
+            dst[1] = tri[1] as i32;
+            dst[2] = tri[2] as i32;
+            dst[3] = -1;
+        });
+    progress(0.72, "Building mesh");
+    let graph = build_stl_scene(points, coord_index, Some(tri_indices));
+    progress(1.0, "Ready");
+    Ok(graph)
 }
 
 /// Parse STL into triangle list (for T4 reference mesh comparison).
@@ -214,18 +356,20 @@ fn parse_stl_binary(data: &[u8]) -> Result<Vec<StlTriangle>, StlError> {
     }
 
     let mut triangles = Vec::with_capacity(count);
-    let mut offset = 84;
-    for _ in 0..count {
-        let normal = read_f32_3(data, offset)?;
-        offset += 12;
-        let v0 = read_f32_3(data, offset)?;
-        offset += 12;
-        let v1 = read_f32_3(data, offset)?;
-        offset += 12;
-        let v2 = read_f32_3(data, offset)?;
-        offset += 12;
-        offset += 2; // attribute byte count
-        triangles.push(StlTriangle { normal, vertices: [v0, v1, v2] });
+    let body = &data[84..84 + count * 50];
+    for record in body.chunks_exact(50) {
+        let mut vals = [0.0f32; 12];
+        for (dst, word) in vals.iter_mut().zip(record[..48].chunks_exact(4)) {
+            *dst = f32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        triangles.push(StlTriangle {
+            normal: [vals[0], vals[1], vals[2]],
+            vertices: [
+                [vals[3], vals[4], vals[5]],
+                [vals[6], vals[7], vals[8]],
+                [vals[9], vals[10], vals[11]],
+            ],
+        });
     }
     Ok(triangles)
 }
@@ -288,23 +432,24 @@ fn parse_stl_ascii(text: &str) -> Result<Vec<StlTriangle>, StlError> {
 }
 
 fn parse_facet_normal(line: &str, normal: &mut [f32; 3]) -> Result<(), StlError> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    // facet normal ni nj nk
-    if parts.len() >= 5 {
-        normal[0] = parts[2].parse().map_err(|_| StlError::InvalidAscii(format!("invalid normal x in: {}", line)))?;
-        normal[1] = parts[3].parse().map_err(|_| StlError::InvalidAscii(format!("invalid normal y in: {}", line)))?;
-        normal[2] = parts[4].parse().map_err(|_| StlError::InvalidAscii(format!("invalid normal z in: {}", line)))?;
+    let mut parts = line.split_whitespace();
+    let _facet = parts.next();
+    let _normal = parts.next();
+    if let (Some(x), Some(y), Some(z)) = (parts.next(), parts.next(), parts.next()) {
+        normal[0] = x.parse().map_err(|_| StlError::InvalidAscii(format!("invalid normal x in: {}", line)))?;
+        normal[1] = y.parse().map_err(|_| StlError::InvalidAscii(format!("invalid normal y in: {}", line)))?;
+        normal[2] = z.parse().map_err(|_| StlError::InvalidAscii(format!("invalid normal z in: {}", line)))?;
     }
     Ok(())
 }
 
 fn parse_vertex(line: &str, vertex: &mut [f32; 3]) -> Result<(), StlError> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    // vertex x y z
-    if parts.len() >= 4 {
-        vertex[0] = parts[1].parse().map_err(|_| StlError::InvalidAscii(format!("invalid vertex x in: {}", line)))?;
-        vertex[1] = parts[2].parse().map_err(|_| StlError::InvalidAscii(format!("invalid vertex y in: {}", line)))?;
-        vertex[2] = parts[3].parse().map_err(|_| StlError::InvalidAscii(format!("invalid vertex z in: {}", line)))?;
+    let mut parts = line.split_whitespace();
+    let _vertex = parts.next();
+    if let (Some(x), Some(y), Some(z)) = (parts.next(), parts.next(), parts.next()) {
+        vertex[0] = x.parse().map_err(|_| StlError::InvalidAscii(format!("invalid vertex x in: {}", line)))?;
+        vertex[1] = y.parse().map_err(|_| StlError::InvalidAscii(format!("invalid vertex y in: {}", line)))?;
+        vertex[2] = z.parse().map_err(|_| StlError::InvalidAscii(format!("invalid vertex z in: {}", line)))?;
     }
     Ok(())
 }
@@ -313,28 +458,43 @@ fn skip_line<'a, I: Iterator<Item = &'a str>>(lines: &mut std::iter::Peekable<I>
     lines.next();
 }
 
-fn triangles_to_scene(triangles: &[StlTriangle]) -> SceneGraph {
+fn triangles_to_scene_with_progress(
+    triangles: &[StlTriangle],
+    progress: crate::ImportProgress<'_>,
+) -> SceneGraph {
     let mut points = Vec::with_capacity(triangles.len() * 3);
     let mut coord_index = Vec::with_capacity(triangles.len() * 4);
-    let mut remap: std::collections::HashMap<[u32; 3], i32> =
-        std::collections::HashMap::with_capacity(triangles.len() * 2);
+    let mut remap: FastHashMap<[u32; 3], i32> =
+        FastHashMap::with_capacity_and_hasher(triangles.len() * 2, Default::default());
 
     for tri in triangles {
         for v in tri.vertices {
             let key = rc3d_core::utils::hash::f32x3_to_bits(v);
-            let idx = if let Some(&i) = remap.get(&key) {
-                i
-            } else {
-                let i = points.len() as i32;
-                points.push(Vec3::from(v));
-                remap.insert(key, i);
-                i
+            let idx = match remap.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let i = points.len() as i32;
+                    points.push(Vec3::from(v));
+                    e.insert(i);
+                    i
+                }
             };
             coord_index.push(idx);
         }
         coord_index.push(-1);
     }
+    drop(remap);
+    progress(0.72, "Building mesh");
+    let graph = build_stl_scene(points, coord_index, None);
+    progress(1.0, "Ready");
+    graph
+}
 
+fn build_stl_scene(
+    points: Vec<Vec3>,
+    coord_index: Vec<i32>,
+    tri_indices: Option<Vec<u32>>,
+) -> SceneGraph {
     let mut graph = SceneGraph::new();
     let root = graph.add_root(NodeData::Separator(SeparatorNode));
     // STL usually has no material payload; inject a readable default material for contrast.
@@ -353,9 +513,21 @@ fn triangles_to_scene(triangles: &[StlTriangle]) -> SceneGraph {
         }),
     );
     const MAX_VERTICES_PER_CHUNK: usize = 2_000_000;
-    let chunks = split_indexed_face_set_into_chunks(&points, &coord_index, MAX_VERTICES_PER_CHUNK);
+    let chunks = if points.len() <= MAX_VERTICES_PER_CHUNK {
+        vec![(points, coord_index)]
+    } else {
+        split_indexed_face_set_into_chunks(&points, &coord_index, MAX_VERTICES_PER_CHUNK)
+    };
+    let single_chunk = chunks.len() == 1;
+    let mut provided_tri_indices = tri_indices;
     for (chunk_points, chunk_indices) in chunks {
-        let tri_indices = rc3d_mesh::tri_indices_from_coord_index(&chunk_indices);
+        let tri_indices = if single_chunk {
+            provided_tri_indices
+                .take()
+                .unwrap_or_else(|| rc3d_mesh::tri_indices_from_coord_index(&chunk_indices))
+        } else {
+            rc3d_mesh::tri_indices_from_coord_index(&chunk_indices)
+        };
         let spec = crate::geometry_spec::geometry_spec_from_imported_mesh(
             crate::geometry_spec::ImportedMeshSpecInput {
                 positions: &chunk_points,
@@ -363,6 +535,7 @@ fn triangles_to_scene(triangles: &[StlTriangle]) -> SceneGraph {
                 texcoords: None,
                 indices: &tri_indices,
                 material_slots: None,
+                positions_welded: true,
             },
         );
         let mut ifs = IndexedFaceSetNode::from_coord_index(chunk_indices);
@@ -383,13 +556,13 @@ fn split_indexed_face_set_into_chunks(
     let mut out: Vec<(Vec<Vec3>, Vec<i32>)> = Vec::new();
     let mut chunk_points: Vec<Vec3> = Vec::new();
     let mut chunk_indices: Vec<i32> = Vec::new();
-    let mut remap: HashMap<i32, i32> = HashMap::new();
+    let mut remap: FastHashMap<i32, i32> = FastHashMap::default();
     let mut face: Vec<i32> = Vec::with_capacity(3);
 
     let flush_chunk = |out: &mut Vec<(Vec<Vec3>, Vec<i32>)>,
                        chunk_points: &mut Vec<Vec3>,
                        chunk_indices: &mut Vec<i32>,
-                       remap: &mut HashMap<i32, i32>| {
+                       remap: &mut FastHashMap<i32, i32>| {
         if !chunk_indices.is_empty() {
             out.push((std::mem::take(chunk_points), std::mem::take(chunk_indices)));
             remap.clear();

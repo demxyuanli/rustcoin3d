@@ -281,7 +281,7 @@ impl Default for FidelityPolicy {
             angle_tol: 0.05,
             pixel_error_target: 0.75,
             max_depth: 8,
-            normal_crease_deg: 45.0,
+            normal_crease_deg: 60.0,
             feature_crease_deg: 30.0,
         }
     }

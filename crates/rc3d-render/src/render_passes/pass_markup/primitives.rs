@@ -94,10 +94,14 @@ fn is_ndc_occluded(
     let (px, py) = (px as u32, py as u32);
     if px >= buf_w || py >= buf_h { return false; }
     let sampled = depth_buf[(py * buf_w + px) as usize];
+    // The occlusion depth grid is downsampled (coarse nearest sampling), so a
+    // coplanar annotation can sit a few texels away from the sampled surface.
+    // Only cull when the surface is clearly in front of the annotation.
+    const DEPTH_TOL: f32 = 0.01;
     if depth_reversed_z {
-        sampled > p[2] // reversed: closer = larger z
+        sampled > p[2] + DEPTH_TOL // reversed: closer = larger z
     } else {
-        sampled < p[2] // normal: closer = smaller z
+        sampled < p[2] - DEPTH_TOL // normal: closer = smaller z
     }
 }
 
@@ -138,6 +142,15 @@ pub(super) fn project_annotation_elements(
         }
         // --- end culling ---
 
+        // CAD measurement markup often lies directly on the picked surface.
+        // Bias lines and labels slightly toward the camera so they win the
+        // depth test against the coplanar faces without z-fighting.
+        const MARKUP_DEPTH_BIAS: f32 = 0.0015;
+        let depth_sign = if depth_reversed_z {
+            MARKUP_DEPTH_BIAS
+        } else {
+            -MARKUP_DEPTH_BIAS
+        };
         let proj_ndc = |p: &[f32; 3]| {
             project_point_ndc(
                 Vec3::new(p[0], p[1], p[2]),
@@ -145,9 +158,21 @@ pub(super) fn project_annotation_elements(
                 scene_vp,
                 depth_reversed_z,
             )
+            .map(|mut ndc| {
+                ndc[2] = (ndc[2] + depth_sign).clamp(0.0, 1.0);
+                ndc
+            })
         };
+        let z_grad = Vec3::new(
+            scene_vp.x_axis.z,
+            scene_vp.y_axis.z,
+            scene_vp.z_axis.z,
+        );
+        let denom = z_grad.length_squared().max(1.0e-8);
+        let bias_world = z_grad * (depth_sign / denom);
+        let label_model = glam::Mat4::from_translation(bias_world) * model;
         let ctx = LabelCtx {
-            model,
+            model: label_model,
             scene_vp,
             screen_w,
             screen_h,

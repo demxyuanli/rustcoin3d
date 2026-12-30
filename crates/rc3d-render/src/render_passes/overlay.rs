@@ -79,6 +79,7 @@ pub(super) fn encode_swapchain_overlays(
     renderer.gpu.flat_pool.flush(&renderer.queue);
     renderer.gpu.line_pool.flush(&renderer.queue);
     renderer.gpu.section_cap_pool.flush(&renderer.queue);
+    renderer.gpu.section_line_pool.flush(&renderer.queue);
 
     let ti_hud = renderer.gpu_timer.begin(&mut encoder, "HUD+Overlay");
 
@@ -133,7 +134,6 @@ pub(super) fn encode_swapchain_overlays(
         renderer,
         &mut encoder,
         view,
-        &depth_view,
         renderer.frame.scene_vp,
         ctx.depth_reversed_z,
     );
@@ -155,100 +155,107 @@ pub(super) fn encode_swapchain_overlays(
     // Annotation occlusion depth: harvest last frame's async readback (if any),
     // then encode a fresh whole-screen downsample + copy for the next frame.
     const ALIGN: u32 = 256; // COPY_BYTES_PER_ROW_ALIGNMENT
-    let ds = 4u32;
-    let dw = ew.div_ceil(ds);
-    let dh = eh.div_ceil(ds);
-    let row_bytes = (dw * 4).div_ceil(ALIGN) * ALIGN;
-    let dims_changed = renderer.frame.occlusion_dims.0 != dw || renderer.frame.occlusion_dims.1 != dh;
+    let capture_occlusion = !renderer.overlay_pass;
+    let mut occlusion_captured = false;
+    if capture_occlusion {
+        let ds = 4u32;
+        let dw = ew.div_ceil(ds);
+        let dh = eh.div_ceil(ds);
+        let row_bytes = (dw * 4).div_ceil(ALIGN) * ALIGN;
+        let dims_changed = renderer.frame.occlusion_dims.0 != dw || renderer.frame.occlusion_dims.1 != dh;
 
-    // 1) Harvest a completed (non-blocking) readback from a previous frame.
-    if let Some(pending) = renderer.frame.occlusion_map_pending.take() {
-        match pending.load(std::sync::atomic::Ordering::Acquire) {
-            1 => {
-                if let Some(ref buf) = renderer.frame.occlusion_capture_buf {
-                    let (bw, bh, brow) = renderer.frame.occlusion_dims;
-                    let padded_w = (brow / 4) as usize;
-                    {
-                        let mapped = buf.slice(..).get_mapped_range().expect("occlusion map");
-                        let raw: &[f32] = bytemuck::cast_slice(&mapped);
-                        let mut data = Vec::with_capacity((bw * bh) as usize);
-                        for row in 0..bh as usize {
-                            let start = row * padded_w;
-                            data.extend_from_slice(&raw[start..start + bw as usize]);
+        // 1) Harvest a completed (non-blocking) readback from a previous frame.
+        if let Some(pending) = renderer.frame.occlusion_map_pending.take() {
+            match pending.load(std::sync::atomic::Ordering::Acquire) {
+                1 => {
+                    if let Some(ref buf) = renderer.frame.occlusion_capture_buf {
+                        let (bw, bh, brow) = renderer.frame.occlusion_dims;
+                        let padded_w = (brow / 4) as usize;
+                        {
+                            let mapped = buf.slice(..).get_mapped_range().expect("occlusion map");
+                            let raw: &[f32] = bytemuck::cast_slice(&mapped);
+                            let mut data = Vec::with_capacity((bw * bh) as usize);
+                            for row in 0..bh as usize {
+                                let start = row * padded_w;
+                                data.extend_from_slice(&raw[start..start + bw as usize]);
+                            }
+                            renderer.frame.occlusion_data = Some((data, bw, bh));
                         }
-                        renderer.frame.occlusion_data = Some((data, bw, bh));
+                        buf.unmap();
                     }
-                    buf.unmap();
+                }
+                2 => {} // mapping failed; buffer is back to unmapped state, retry below
+                _ => {
+                    // Mapping still in flight: keep waiting and skip this frame's
+                    // capture (the buffer must not be written while mapped).
+                    renderer.frame.occlusion_map_pending = Some(pending);
                 }
             }
-            2 => {} // mapping failed; buffer is back to unmapped state, retry below
-            _ => {
-                // Mapping still in flight: keep waiting and skip this frame's
-                // capture (the buffer must not be written while mapped).
-                renderer.frame.occlusion_map_pending = Some(pending);
-            }
         }
-    }
 
-    let occlusion_buf_free = renderer.frame.occlusion_map_pending.is_none();
-    if dims_changed && occlusion_buf_free {
-        let size = (row_bytes * dh) as u64;
-        renderer.frame.occlusion_capture_buf = Some(renderer.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("occlusion depth capture"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        }));
-        renderer.frame.occlusion_dims = (dw, dh, row_bytes);
-    }
+        let occlusion_buf_free = renderer.frame.occlusion_map_pending.is_none();
+        if dims_changed && occlusion_buf_free {
+            let size = (row_bytes * dh) as u64;
+            renderer.frame.occlusion_capture_buf = Some(renderer.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("occlusion depth capture"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+            renderer.frame.occlusion_dims = (dw, dh, row_bytes);
+        }
 
-    // 2) Downsample the full depth buffer into a small R32Float grid covering
-    //    the WHOLE screen, then copy it into the staging buffer. A direct
-    //    depth-to-buffer copy would only capture the top-left dw×dh pixels.
-    let mut occlusion_captured = false;
-    if occlusion_buf_free && !(dims_changed && renderer.frame.occlusion_capture_buf.is_none()) {
-        ensure_occlusion_downsample_resources(renderer, dw, dh);
-        if let (Some(pipeline), Some(bgl), Some((ds_tex, ds_view)), Some(buf)) = (
-            renderer.gpu.occlusion_downsample_pipeline.as_ref(),
-            renderer.gpu.occlusion_downsample_bgl.as_ref(),
-            renderer.gpu.occlusion_downsample_tex.as_ref(),
-            renderer.frame.occlusion_capture_buf.as_ref(),
-        ) {
-            let bg = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Occlusion Downsample BG"),
-                layout: bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth_read_view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(ds_view) },
-                ],
-            });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("Occlusion Downsample"),
-                    timestamp_writes: None,
+        // 2) Downsample the full depth buffer into a small R32Float grid covering
+        //    the WHOLE screen, then copy it into the staging buffer. A direct
+        //    depth-to-buffer copy would only capture the top-left dw×dh pixels.
+        if occlusion_buf_free && !(dims_changed && renderer.frame.occlusion_capture_buf.is_none()) {
+            ensure_occlusion_downsample_resources(renderer, dw, dh);
+            if let (Some(pipeline), Some(bgl), Some((ds_tex, ds_view)), Some(buf)) = (
+                renderer.gpu.occlusion_downsample_pipeline.as_ref(),
+                renderer.gpu.occlusion_downsample_bgl.as_ref(),
+                renderer.gpu.occlusion_downsample_tex.as_ref(),
+                renderer.frame.occlusion_capture_buf.as_ref(),
+            ) {
+                let bg = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Occlusion Downsample BG"),
+                    layout: bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth_read_view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(ds_view) },
+                    ],
                 });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
-            }
-            encoder.copy_texture_to_buffer(
-                ds_tex.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: buf,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(row_bytes),
-                        rows_per_image: Some(dh),
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("Occlusion Downsample"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
+                }
+                encoder.copy_texture_to_buffer(
+                    ds_tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: buf,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row_bytes),
+                            rows_per_image: Some(dh),
+                        },
                     },
-                },
-                wgpu::Extent3d { width: dw, height: dh, depth_or_array_layers: 1 },
-            );
-            occlusion_captured = true;
+                    wgpu::Extent3d { width: dw, height: dh, depth_or_array_layers: 1 },
+                );
+                occlusion_captured = true;
+            }
         }
     }
 
     // Borrow occlusion data without cloning (~0.5 MB/frame at 1080p).
-    let occlusion = renderer.frame.occlusion_data.take();
+    let occlusion = if capture_occlusion {
+        renderer.frame.occlusion_data.take()
+    } else {
+        None
+    };
     // Static frame: reuse cached projection output. Overlay tiles render a
     // separate scene/world, so the main film's cached markup/labels must not
     // be reused for them.
@@ -268,7 +275,9 @@ pub(super) fn encode_swapchain_overlays(
         renderer.frame.cached_projected_markup = projected;
         renderer.frame.cached_projected_labels = wl;
     }
-    renderer.frame.occlusion_data = occlusion;
+    if capture_occlusion {
+        renderer.frame.occlusion_data = occlusion;
+    }
     // Take cached fields to avoid borrow conflict with pass_markup's &mut renderer.
     let cache_markup = std::mem::take(&mut renderer.frame.cached_projected_markup);
     let cache_labels = std::mem::take(&mut renderer.frame.cached_projected_labels);
@@ -288,6 +297,7 @@ pub(super) fn encode_swapchain_overlays(
     renderer.frame.cached_projected_labels = cache_labels;
     renderer.gpu.flat_pool.flush(&renderer.queue);
     renderer.gpu.line_pool.flush(&renderer.queue);
+    renderer.gpu.section_line_pool.flush(&renderer.queue);
 
     renderer.encode_overlay_composite(&mut encoder, view);
     pass_hud::encode_hud_overlay(

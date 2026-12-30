@@ -21,6 +21,7 @@ members = [
     "crates/rc3d-editor",
     "crates/rc3d-examples",
     "crates/rc3d-studio",
+    "crates/copusv",
 ]
 resolver = "2"
 

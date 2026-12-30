@@ -1,4 +1,6 @@
 pub mod camera;
+pub mod camera_clip;
+pub mod camera_view;
 pub mod engine;
 pub mod gizmo_bind;
 pub mod import;
@@ -20,7 +22,7 @@ pub use camera::{
     CAD_FRAME_MIN_RADIUS, CAD_VIEW_FIT_FACTOR, CameraController, StandardView, ViewPreset,
 };
 pub use import::{default_scene_loader, import_file, resolve_file_nodes};
-pub use engine::Engine;
+pub use engine::{Engine, OverlayPointerPhase};
 pub use event_route::{EventRouteOpts, EventRouteResult};
 pub use overlay::{OverlayCorner, OverlayViewport, OVERLAY_NAV_CUBE};
 pub use nav_cube::{

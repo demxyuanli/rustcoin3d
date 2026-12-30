@@ -93,14 +93,14 @@ fn try_extract_orthographic_clip_distances(projection: Mat4) -> Option<(f32, f32
     if cz > 0.0 {
         let zn = (cw - 1.0) / cz;
         let zf = cw / cz;
-        if !zn.is_finite() || !zf.is_finite() || zn <= 0.0 || zf <= zn {
+        if !zn.is_finite() || !zf.is_finite() || zf <= zn {
             return None;
         }
         return Some((zn, zf));
     }
 
     let zn = cw / cz;
-    if !zn.is_finite() || zn <= 0.0 {
+    if !zn.is_finite() {
         return None;
     }
     let zf = zn - 1.0 / cz;

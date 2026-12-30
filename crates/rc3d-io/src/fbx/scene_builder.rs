@@ -119,6 +119,7 @@ pub fn build_scene(data: &FbxData) -> Result<SceneGraph, super::FbxError> {
                         },
                         indices: &tri_indices,
                         material_slots: None,
+                        positions_welded: false,
                     },
                 );
                 let mut ifs = IndexedFaceSetNode::from_coord_index(geo.indices.clone());

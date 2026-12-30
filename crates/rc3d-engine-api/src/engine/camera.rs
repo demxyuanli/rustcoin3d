@@ -200,6 +200,21 @@ impl Engine {
         self.controller.orbit(dx, dy);
     }
 
+    /// Refresh camera clip bounds from the current scene AABB when the graph changes.
+    pub(super) fn sync_camera_clip_bounds(&mut self) {
+        let graph_ptr = &self.world.graph as *const _ as usize;
+        let revision = self.world.graph.state_revision();
+        if self.clip_bounds_key == Some((graph_ptr, revision)) {
+            return;
+        }
+        let bounds = rc3d_scene::GetBoundingBoxAction::compute_scene_aabb(&self.world.graph);
+        self.controller.set_clip_bounds(bounds.clone());
+        for vc in &mut self.viewport_cameras.cameras {
+            vc.controller.set_clip_bounds(bounds.clone());
+        }
+        self.clip_bounds_key = Some((graph_ptr, revision));
+    }
+
     /// Mutable access to the viewport layout (for splitter drag, quad splits, etc.).
     pub fn viewport_layout_mut(&mut self) -> &mut rc3d_render::viewport::ViewportLayout {
         self.renderer

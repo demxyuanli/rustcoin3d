@@ -6,6 +6,7 @@ mod resource_lifecycle;
 mod frame_scheduler;
 mod pass_orchestration;
 mod presentation;
+mod section_caps;
 mod overlay_viewport;
 mod tier;
 mod init;
@@ -71,6 +72,9 @@ pub struct Renderer {
     user_display_mode: DisplayMode,
     /// Effective CAD tier: allow CSM shadow pass when geometry/display mode allow it.
     pub(crate) tier_wants_shadow: bool,
+    /// User override for shadow rendering. When `Some`, re-applying the CAD tier or
+    /// compositor look keeps the explicit user choice instead of resetting it.
+    pub(crate) shadow_override: Option<bool>,
     /// Effective CAD tier: allow outline/edge overlay passes when display mode allows it.
     pub(crate) tier_wants_edges: bool,
     /// When true, edge overlay uses all triangle edges (wireframe) instead of feature edges.
@@ -114,6 +118,8 @@ pub struct Renderer {
     /// Cached CubeCamera probe descriptors keyed by (scene ptr, scene revision).
     pub(crate) cube_camera_probe_key: (usize, u64),
     pub(crate) cube_camera_probes: Vec<crate::cube_camera::ProbeDesc>,
+    /// Cached section cut-contour geometry buffers (keyed by plane + draw identities).
+    pub(crate) section_contour_cache: section_caps::SectionContourCache,
     pub outline_width: f32,
     /// Selection/bbox outline color. Default: orange.
     pub outline_color: [f32; 4],
@@ -125,6 +131,15 @@ pub struct Renderer {
     pub feature_edge_color: [f32; 4],
     /// Feature / wireframe edge core width in pixels (0.5..=6.0). Default: 1.0.
     pub feature_edge_width: f32,
+    /// RGBA for section cut-contour lines on clipped solids. Default: near-black charcoal.
+    pub section_contour_color: [f32; 4],
+    /// Core width in pixels for section cut-contour lines (0.5..=6.0). Default: 1.0.
+    pub section_contour_width: f32,
+    /// Draw cut-contour lines around section caps. Default: true.
+    pub section_contours_enabled: bool,
+    /// Tint section caps with each cut part's own material color (OCCT/Mayo
+    /// `SetUseObjectMaterial(true)`) instead of the single cap style color.
+    pub section_cap_use_object_material: bool,
     /// Full wireframe overlay edge color. Default: dark blue.
     pub wireframe_edge_color: [f32; 4],
     /// Occluded HiddenLine dashes (Fast HLR). Default: mid gray.
@@ -147,6 +162,8 @@ pub struct Renderer {
     pub ghost_opacity: f32,
     /// World-space gizmo line batches (Engine / editor overlay).
     pub gizmo_line_batches: Vec<(Vec<crate::vertex::LineVertex>, [f32; 4])>,
+    /// World-space translucent triangles drawn under gizmo lines (section widget fill).
+    pub gizmo_triangle_batches: Vec<(Vec<crate::vertex::LineVertex>, [f32; 4])>,
     /// Depth of field: world-space focus distance (default 5.0).
     pub dof_focus_distance: f32,
     /// Depth of field: lens aperture size (default 2.0).

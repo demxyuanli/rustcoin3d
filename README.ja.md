@@ -37,8 +37,11 @@ cargo run -p rc3d-studio
 # 全サンプルをビルド
 cargo build -p rc3d-examples --examples
 
-# 3D ファイルのインポートと表示
-cargo run -p rc3d-examples --example import_viewer -- model.stl
+# デスクトップ 3D ジオメトリビューア（Mayo 風）：メニューバー、ツールバー、右側コントロールパネル、
+# モデルツリー、ステータスバー、中央の読み込み/ヘルプダイアログ。ドロップ / Ctrl+O で開く。
+# ショートカット：F フィット、1-7 ビュー、Q/E 回転、D 表示モード、P 投影、G グリッド、T 三軸、
+# C/X/V クリップと 3D ドラッグハンドル、M/N/B 測定、H/I/U 表示切替
+cargo run -p copusv -- model.stl
 
 # 適応品質ストレステスト
 cargo run -p rc3d-examples --example adaptive_stress_test
@@ -67,8 +70,9 @@ crates/
 ├── rc3d-pdf/        — 3D PDF エクスポート（U3D）
 ├── rc3d-engine-api/ — エンジンファサード（ウィンドウ、カメラ、レンダー、合成器）
 ├── rc3d-editor/     — エディタライブラリ（キーマップ、コマンド、適用、Fluent UI）
-├── rc3d-examples/   — デモアプリケーション（51サンプル）
+├── rc3d-examples/   — デモアプリケーション（サンプル）
 ├── rc3d-studio/     — デスクトップエディタホスト（ワークスペース、i18n、ケースライブラリ）
+├── copusv/          — デスクトップ 3D ジオメトリビューア（Mayo 風）
 └── rc3d-cli-editor/ — ターミナルベースのエディタ
 ```
 
@@ -171,7 +175,7 @@ fn main() {
 | レンダリング | `pbr_scene`, `pbr_materials`, `pbr_variant_viewer`, `render_features`, `render_effects`, `material_variants`, `instancing`, `wboit_demo` |
 | ライティング | `area_light`, `light_linking`, `shadow_demo`, `reflection` |
 | カメラ | `stereo_camera`, `walk_camera` |
-| インポート | `import_viewer` |
+| インポート | デスクトップビューアは `copusv` crate |
 | アニメーション | `animation_demo`, `animation_control_panel`, `blend_animation` |
 | エディタ | `selection_set`, `picking`, `markup_dimensions`, `annotation_edit` |
 | エンジン | `engines_demo`, `scripted_scene` |

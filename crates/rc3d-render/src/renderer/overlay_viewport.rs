@@ -83,6 +83,7 @@ impl super::Renderer {
         let saved_ss_edges = self.screen_space_edges;
         let saved_ss_sel = self.screen_space_selection_outline;
         let saved_gizmo = std::mem::take(&mut self.gizmo_line_batches);
+        let saved_gizmo_tris = std::mem::take(&mut self.gizmo_triangle_batches);
         let saved_bg = self.gpu.bg_settings.clone();
         let saved_hzb = self.gpu.hzb.take();
         let saved_depth = self.gpu.depth_texture.take();
@@ -192,6 +193,7 @@ impl super::Renderer {
         self.screen_space_edges = saved_ss_edges;
         self.screen_space_selection_outline = saved_ss_sel;
         self.gizmo_line_batches = saved_gizmo;
+        self.gizmo_triangle_batches = saved_gizmo_tris;
         self.gpu.bg_settings = saved_bg;
         self.gpu.hzb = saved_hzb;
         self.gpu.depth_texture = saved_depth;

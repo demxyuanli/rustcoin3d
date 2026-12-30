@@ -93,6 +93,29 @@ pub(super) fn push_circle_3d(
     }
 }
 
+/// Screen-stable world height of a label, used to keep dimension text clear
+/// of the dimension line it annotates.
+fn label_height_world(
+    ctx: &LabelCtx<'_>,
+    style: &AnnotationStyle,
+    extension_len: f32,
+    at: [f32; 3],
+    bitangent: [f32; 3],
+) -> f32 {
+    resolve_label_height_world(
+        extension_len,
+        style.label_height_factor,
+        style.font_size,
+        at,
+        bitangent,
+        ctx.model,
+        ctx.scene_vp,
+        ctx.screen_w,
+        ctx.screen_h,
+        ctx.depth_reversed_z,
+    )
+}
+
 pub(super) fn push_world_label(
     labels: &mut Vec<WorldLabelCommand>,
     ctx: &LabelCtx<'_>,
@@ -226,9 +249,10 @@ pub(super) fn draw_linear_dimension(
         (points[4][1] + points[5][1]) * 0.5,
         (points[4][2] + points[5][2]) * 0.5,
     ];
-    let label_at = offset_point_along(offset_dir, mid_3d, extension_len * 0.04);
     let tangent = tangent_xyz(points[4], points[5]);
     let (_, bitangent) = linear_dimension_label_basis(start, end, offset_dir);
+    let text_h = label_height_world(ctx, style, extension_len, mid_3d, bitangent);
+    let label_at = offset_point_along(offset_dir, mid_3d, text_h * 0.68);
     push_world_label(
         labels,
         ctx,
@@ -308,13 +332,15 @@ pub(super) fn draw_radial_dimension(
         (center[2] + perimeter[2]) * 0.5,
     ];
     let (tangent, bitangent) = extent_label_basis(center, perimeter);
+    let text_h = label_height_world(ctx, style, style.extension_len, mid, bitangent);
+    let label_at = offset_point_along(bitangent, mid, text_h * 0.68);
     push_world_label(
         labels,
         ctx,
         style,
         style.extension_len,
         text,
-        mid,
+        label_at,
         tangent,
         bitangent,
         color,
@@ -352,13 +378,15 @@ pub(super) fn draw_diameter_dimension(
     let text = resolve_diameter_label(label, label_mode, d, style);
     let mid = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5, (p1[2] + p2[2]) * 0.5];
     let (tangent, bitangent) = extent_label_basis(p1, p2);
+    let text_h = label_height_world(ctx, style, style.extension_len, mid, bitangent);
+    let label_at = offset_point_along(bitangent, mid, text_h * 0.68);
     push_world_label(
         labels,
         ctx,
         style,
         style.extension_len,
         text,
-        mid,
+        label_at,
         tangent,
         bitangent,
         color,

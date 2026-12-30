@@ -13,6 +13,7 @@ use rc3d_mesh::fidelity::{mesh_to_geometry_spec, MeshSpecOptions};
 use rc3d_mesh::topology::TriangleMesh;
 use rc3d_scene::node_data::{IndexedFaceSetNode, SeparatorNode};
 use rc3d_scene::{NodeData, SceneGraph};
+use rayon::prelude::*;
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
@@ -160,6 +161,8 @@ pub struct ImportedMeshSpecInput<'a> {
     pub indices: &'a [u32],
     /// Optional per-triangle material slot used to build geometry parts.
     pub material_slots: Option<&'a [u32]>,
+    /// True when positions are already spatially deduplicated by the importer.
+    pub positions_welded: bool,
 }
 
 /// Compact consecutive per-triangle material slots into index-buffer parts.
@@ -204,7 +207,10 @@ pub fn geometry_spec_from_imported_mesh(input: ImportedMeshSpecInput<'_>) -> Geo
 
     let vertex_count = input.positions.len();
     let valid_length = input.indices.len() % 3 == 0
-        && input.indices.iter().all(|&i| (i as usize) < vertex_count);
+        && input
+            .indices
+            .par_iter()
+            .all(|&i| (i as usize) < vertex_count);
     let mut cleaned_indices;
     let mut cleaned_slots;
     let mut indices = input.indices;
@@ -232,19 +238,34 @@ pub fn geometry_spec_from_imported_mesh(input: ImportedMeshSpecInput<'_>) -> Geo
     let authored_normals = input
         .normals
         .is_some_and(|n| !n.is_empty() && n.len() == vertex_count);
-    let mut mesh = TriangleMesh::from_indexed(input.positions, indices);
-    if authored_normals {
-        if let Some(normals) = input.normals {
-            mesh.normals = normals.to_vec();
-        }
-    }
-    if let Some(texcoords) = input.texcoords {
-        if texcoords.len() == vertex_count {
-            mesh.texcoords = texcoords.to_vec();
-        }
+    let authored_normal_slice = if authored_normals {
+        input.normals
+    } else {
+        None
+    };
+    let mut mesh = TriangleMesh::from_indexed_for_spec(
+        input.positions,
+        indices,
+        authored_normal_slice,
+        input.texcoords,
+        input.positions_welded,
+    );
+    let has_texcoords = input.texcoords.is_some_and(|tc| {
+        tc.len() == vertex_count && tc.par_iter().any(|uv| uv[0] != 0.0 || uv[1] != 0.0)
+    });
+    if authored_normals || has_texcoords {
+        mesh.compute_tangents();
     }
     let fidelity = GeometryFidelity::imported_mesh(authored_normals);
-    let options = MeshSpecOptions::default();
+    let defaults = MeshSpecOptions::default();
+    let options = MeshSpecOptions {
+        // Keep mesh-derived feature lines consistent with shading: a facet
+        // whose dihedral angle is smoothed by the normal crease angle must not
+        // be crossed by a dark overlay line (coarse low-poly cylinders/spheres
+        // would otherwise render as a wireframe on top of smooth shading).
+        feature_crease_angle_deg: defaults.crease_angle_deg,
+        ..defaults
+    };
     let mut spec = mesh_to_geometry_spec(&mesh, fidelity, &options);
     if let Some(slots) = slots {
         if slots.len() == indices.len() / 3 {

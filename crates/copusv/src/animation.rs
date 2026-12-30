@@ -12,6 +12,7 @@ pub(crate) struct ModelAnimationEngine {
     target_transform: NodeId,
     debug_overlay_root: NodeId,
     brep_edges_root: Option<NodeId>,
+    exploded_views: Vec<NodeId>,
     panel: Arc<Mutex<RenderFeaturePanelState>>,
     playback_time: f32,
     last_time: Option<f64>,
@@ -22,12 +23,14 @@ impl ModelAnimationEngine {
         target_transform: NodeId,
         debug_overlay_root: NodeId,
         brep_edges_root: Option<NodeId>,
+        exploded_views: Vec<NodeId>,
         panel: Arc<Mutex<RenderFeaturePanelState>>,
     ) -> Self {
         Self {
             target_transform,
             debug_overlay_root,
             brep_edges_root,
+            exploded_views,
             panel,
             playback_time: 0.0,
             last_time: None,
@@ -73,6 +76,7 @@ impl EngineTrait for ModelAnimationEngine {
         } else {
             Vec3::splat(0.0001)
         };
+        let explode_factor = s.explode_factor.clamp(0.0, 4.0);
         drop(s);
 
         // Only touch transform nodes when the values actually change so an
@@ -117,6 +121,24 @@ impl EngineTrait for ModelAnimationEngine {
                         tr.scale = brep_edge_scale;
                     }
                 }
+            }
+        }
+        for &view in &self.exploded_views {
+            let explode_changed = matches!(
+                graph.get(view).map(|entry| &entry.data),
+                Some(NodeData::ExplodedView(ev)) if (ev.factor - explode_factor).abs() > 1.0e-5
+            );
+            if explode_changed {
+                if let Some(entry) = graph.get_mut(view) {
+                    if let NodeData::ExplodedView(ev) = &mut entry.data {
+                        ev.factor = explode_factor;
+                    }
+                }
+                rc3d_render::dirty_flags::mark_node_dirty(
+                    graph,
+                    view,
+                    rc3d_scene::node_entry::dirty_flags::TRANSFORM,
+                );
             }
         }
     }

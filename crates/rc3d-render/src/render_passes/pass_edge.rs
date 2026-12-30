@@ -10,6 +10,15 @@ pub(super) const EDGE_HALF_WIDTH_MIN_PX: f32 = 0.15;
 /// Anti-aliasing feather radius in pixels.
 pub(super) const EDGE_AA_FEATHER_PX: f32 = 0.6;
 
+/// Pack up to six world-space clip planes for flat/line uniform blocks.
+pub(super) fn clip_planes_for_uniforms(planes: &[[f32; 4]]) -> [[f32; 4]; 6] {
+    let mut out = [[0.0f32; 4]; 6];
+    for (i, plane) in planes.iter().take(6).enumerate() {
+        out[i] = *plane;
+    }
+    out
+}
+
 pub(super) fn pass_edge_overlay(
     renderer: &mut crate::renderer::Renderer,
     encoder: &mut wgpu::CommandEncoder,
@@ -74,6 +83,9 @@ pub(super) fn pass_edge_overlay(
         (renderer.feature_edge_width * EDGE_HALF_WIDTH_SCALE).max(EDGE_HALF_WIDTH_MIN_PX);
     let aa_px = EDGE_AA_FEATHER_PX;
 
+    let clip_planes = clip_planes_for_uniforms(&renderer.frame.clip_planes);
+    let clip_count = [renderer.frame.clip_planes.len().min(6) as f32, 0.0, 0.0, 0.0];
+
     let mut last_bound_edge_mesh = None;
     let mut last_batched_edge: Option<([u32; 16], [u32; 4], crate::gpu_resource::MeshId)> = None;
     for &i in ctx.edge_order {
@@ -91,8 +103,8 @@ pub(super) fn pass_edge_overlay(
                 mvp: dc.mvp.to_cols_array_2d(),
                 color: edge_color,
                 model: dc.model_matrix.to_cols_array_2d(),
-                clip_planes: [[0.0; 4]; 6],
-                clip_count: [0.0, 0.0, 0.0, 0.0],
+                clip_planes,
+                clip_count,
                 ..Default::default()
             };
             if let Some(offset) = renderer.gpu.flat_pool.push_flat(&uniforms) {
@@ -109,6 +121,9 @@ pub(super) fn pass_edge_overlay(
             mvp: dc.mvp.to_cols_array_2d(),
             color: edge_color,
             line_params: [half_width_px, aa_px, viewport_w, viewport_h],
+            model: dc.model_matrix.to_cols_array_2d(),
+            clip_planes,
+            clip_count,
         };
         if let Some(mesh_id) = ctx.mesh_handles[i] {
             let key = (
@@ -131,19 +146,28 @@ pub(super) fn pass_edge_overlay(
                     continue;
                 }
             }
-            renderer.bind_and_draw_expanded_edges(
+            if !renderer.bind_and_draw_expanded_edges(
                 &mut pass,
                 dc,
                 Some(mesh_id),
                 edge_kind,
-            );
+            ) {
+                pass.set_pipeline(&pl.edge_overlay);
+                renderer.bind_and_draw_edges(&mut pass, dc, Some(mesh_id), edge_kind);
+                pass.set_pipeline(&pl.edge_overlay_aa);
+            }
             last_bound_edge_mesh = None;
             last_batched_edge = None;
             continue;
         }
         if let Some(offset) = renderer.gpu.line_pool.push_line(&line_uniforms) {
             pass.set_bind_group(0, renderer.gpu.line_pool.bind_group(), &[offset]);
-            renderer.bind_and_draw_expanded_edges(&mut pass, dc, None, edge_kind);
+            let drew = renderer.bind_and_draw_expanded_edges(&mut pass, dc, None, edge_kind);
+            if !drew {
+                pass.set_pipeline(&pl.edge_overlay);
+                renderer.bind_and_draw_edges(&mut pass, dc, None, edge_kind);
+                pass.set_pipeline(&pl.edge_overlay_aa);
+            }
             last_bound_edge_mesh = None;
             last_batched_edge = None;
         }

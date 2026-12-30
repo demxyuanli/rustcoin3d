@@ -8,6 +8,9 @@ struct LineUniforms {
     mvp: mat4x4<f32>,
     color: vec4<f32>,
     line_params: vec4<f32>,  // (half_width_px, aa_px, viewport_w, viewport_h)
+    model: mat4x4<f32>,
+    clip_planes: array<vec4<f32>, 6>,
+    clip_count: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: LineUniforms;
@@ -22,6 +25,7 @@ struct LineVertexExpandedInput {
 struct LineExpandedOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) side: f32,
+    @location(1) world_pos: vec3<f32>,
 }
 
 @vertex
@@ -61,11 +65,19 @@ fn vs_line_expanded(in: LineVertexExpandedInput) -> LineExpandedOutput {
     var out: LineExpandedOutput;
     out.position = vec4<f32>(ndc * w, p0_z * w, w);
     out.side = in.side;
+    out.world_pos = (u.model * vec4<f32>(in.position, 1.0)).xyz;
     return out;
 }
 
 @fragment
 fn fs_line_aa(in: LineExpandedOutput) -> @location(0) vec4<f32> {
+    let clip_count = i32(u.clip_count.x);
+    for (var i = 0; i < clip_count; i = i + 1) {
+        let plane = u.clip_planes[i];
+        if dot(plane.xyz, in.world_pos) + plane.w < 0.0 {
+            discard;
+        }
+    }
     let half_width = u.line_params.x;
     let aa_radius = u.line_params.y;
     let total = half_width + aa_radius;

@@ -14,6 +14,8 @@ struct ExampleApp<F> {
     title: String,
     setup: Option<F>,
     with_hooks: bool,
+    tick: Option<Box<dyn FnMut(&mut Engine) -> bool>>,
+    pending_screenshot: bool,
     engine: Option<Engine>,
     window: Option<winit::window::Window>,
 }
@@ -24,6 +26,25 @@ impl<F: FnOnce(&mut Engine)> ExampleApp<F> {
             title: title.into(),
             setup: Some(setup),
             with_hooks,
+            tick: None,
+            pending_screenshot: false,
+            engine: None,
+            window: None,
+        }
+    }
+
+    fn new_with_tick(
+        title: impl Into<String>,
+        setup: F,
+        with_hooks: bool,
+        tick: Box<dyn FnMut(&mut Engine) -> bool>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            setup: Some(setup),
+            with_hooks,
+            tick: Some(tick),
+            pending_screenshot: false,
             engine: None,
             window: None,
         }
@@ -39,12 +60,15 @@ impl<F: FnOnce(&mut Engine)> ApplicationHandler for ExampleApp<F> {
         let window = event_loop
             .create_window(WindowAttributes::default().with_title(&self.title))
             .expect("failed to create window");
-
         let mut engine = Engine::new(&window);
         if let Some(setup) = self.setup.take() {
             setup(&mut engine);
         }
-        maybe_screenshot(&mut engine, &self.title);
+        if self.tick.is_some() {
+            self.pending_screenshot = std::env::args().any(|a| a == "--screenshot");
+        } else {
+            maybe_screenshot(&mut engine, &self.title);
+        }
 
         self.engine = Some(engine);
         self.window = Some(window);
@@ -62,7 +86,16 @@ impl<F: FnOnce(&mut Engine)> ApplicationHandler for ExampleApp<F> {
         match event {
             WindowEvent::RedrawRequested => {
                 if let Some(engine) = self.engine.as_mut() {
-                    engine.render();
+                    let ready = match self.tick.as_mut() {
+                        Some(tick) => tick(engine),
+                        None => true,
+                    };
+                    if ready && self.pending_screenshot {
+                        self.pending_screenshot = false;
+                        maybe_screenshot(engine, &self.title);
+                    } else {
+                        engine.render();
+                    }
                 }
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
@@ -129,6 +162,21 @@ pub fn run_example_with_hooks(title: &str, setup: impl FnOnce(&mut Engine)) {
     let _ = env_logger::try_init();
     let event_loop = EventLoop::new().expect("failed to create event loop");
     let mut app = ExampleApp::new(title, setup, true);
+    event_loop.run_app(&mut app).expect("event loop failed");
+}
+
+/// Run an example with a per-frame update callback invoked before rendering.
+///
+/// The callback returns `true` once deferred setup work is complete. When
+/// `--screenshot` is requested, the capture is deferred until that point.
+pub fn run_example_with_hooks_and_tick(
+    title: &str,
+    setup: impl FnOnce(&mut Engine),
+    tick: impl FnMut(&mut Engine) -> bool + 'static,
+) {
+    let _ = env_logger::try_init();
+    let event_loop = EventLoop::new().expect("failed to create event loop");
+    let mut app = ExampleApp::new_with_tick(title, setup, true, Box::new(tick));
     event_loop.run_app(&mut app).expect("event loop failed");
 }
 

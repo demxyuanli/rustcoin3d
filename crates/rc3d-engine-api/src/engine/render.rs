@@ -26,6 +26,9 @@ impl Engine {
         // Advance smoothed camera input / fly-to animations before any camera
         // node or overlay viewport is updated for this frame.
         self.advance_camera_motion();
+        // Keep clip planes around the current scene AABB so zoom-in cannot
+        // slice a large assembly with a distance-only near plane.
+        self.sync_camera_clip_bounds();
         // Extract pre-render hook to avoid borrow conflict with renderer
         let mut pre_hook = self.pre_render_hook.take();
         self.render_overlay_viewports();
@@ -258,9 +261,7 @@ impl Engine {
                 .active()
                 .map(|vc| &vc.controller)
                 .unwrap_or(&self.controller);
-            let eye = controller.eye_position();
-            let near = (controller.distance * 0.001).max(0.01);
-            let far = (controller.distance * 20.0).max(100.0);
+            let (eye, near, far) = controller.fitted_view_camera(false);
             let mut camera = rc3d_scene::node_data::PerspectiveCameraNode::look_at(
                 eye,
                 controller.target,
@@ -346,6 +347,10 @@ impl Engine {
         renderer
             .gizmo_line_batches
             .extend(self.overlay_line_batches.iter().cloned());
+        renderer.gizmo_triangle_batches.clear();
+        renderer
+            .gizmo_triangle_batches
+            .extend(self.overlay_triangle_batches.iter().cloned());
 
         renderer.update_cube_cameras_for_revision(
             &self.world.graph,

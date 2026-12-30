@@ -74,6 +74,7 @@ pub struct RenderFeaturePanelState {
     pub channel_b_weight: f32,
     pub channel_c_weight: f32,
     pub time_scale: f32,
+    pub explode_factor: f32,
     pub crossfade: Option<CrossfadeRequest>,
 }
 
@@ -95,6 +96,7 @@ impl Default for RenderFeaturePanelState {
             channel_b_weight: 1.0,
             channel_c_weight: 0.0,
             time_scale: 1.0,
+            explode_factor: 0.0,
             crossfade: None,
         }
     }

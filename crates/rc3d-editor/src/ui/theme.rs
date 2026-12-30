@@ -263,6 +263,27 @@ fn install_fonts(ctx: &egui::Context) {
         }
     }
 
+    // Japanese kana/kanji coverage for ja locale.
+    for (path, name, index) in [
+        (r"C:\Windows\Fonts\YuGothR.ttc", "yu_gothic", 0u32),
+        (r"C:\Windows\Fonts\meiryo.ttc", "meiryo", 0u32),
+        (r"C:\Windows\Fonts\msgothic.ttc", "msgothic", 0u32),
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut data = FontData::from_owned(bytes);
+            data.index = index;
+            fonts.font_data.insert(name.to_owned(), Arc::new(data));
+            if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
+                proportional.push(name.to_owned());
+            }
+            if let Some(monospace) = fonts.families.get_mut(&FontFamily::Monospace) {
+                monospace.push(name.to_owned());
+            }
+            loaded = true;
+            break;
+        }
+    }
+
     for path in [
         r"C:\Windows\Fonts\SegoeIcons.ttf",
         r"C:\Windows\Fonts\segmdl2.ttf",

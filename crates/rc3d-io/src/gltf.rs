@@ -31,8 +31,19 @@ impl From<gltf::Error> for GltfError {
 
 /// Parse a glTF 2.0 file (.gltf or .glb) into a SceneGraph.
 pub fn parse_gltf_file(path: &Path) -> Result<SceneGraph, GltfError> {
+    parse_gltf_file_with_progress(path, &|_, _| {})
+}
+
+pub fn parse_gltf_file_with_progress(
+    path: &Path,
+    progress: crate::ImportProgress<'_>,
+) -> Result<SceneGraph, GltfError> {
+    progress(0.05, "Loading glTF");
     let (document, buffers, images) = import_gltf(path)?;
-    build_scene(&document, &buffers, &images, path)
+    progress(0.45, "Building glTF scene");
+    let graph = build_scene(&document, &buffers, &images, path)?;
+    progress(1.0, "Ready");
+    Ok(graph)
 }
 
 fn uses_handled_unvalidated_extension(gltf: &gltf::Gltf) -> bool {
@@ -235,6 +246,7 @@ fn build_scene(
                         texcoords: authored_uvs.as_deref(),
                         indices: &tri_indices,
                         material_slots: None,
+                        positions_welded: false,
                     },
                 );
                 let mut ifs = IndexedFaceSetNode::from_coord_index(coord_index);

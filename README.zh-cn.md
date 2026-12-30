@@ -37,8 +37,11 @@ cargo run -p rc3d-studio
 # 构建全部示例
 cargo build -p rc3d-examples --examples
 
-# 导入并查看 3D 文件
-cargo run -p rc3d-examples --example import_viewer -- model.stl
+# 桌面 3D 几何模型查看器（Mayo 风格）：菜单栏、工具栏、右侧控制面板、
+# 模型树、状态栏与居中加载/帮助对话框；支持拖放或 Ctrl+O 打开模型。
+# 快捷键：F 适配、1-7 视图、Q/E 旋转、D 显示模式、P 投影、G 网格、T 三轴、
+# C/X/V 剖切与 3D 拖动手柄、M/N/B 测量、H/I/U 显示隐藏
+cargo run -p copusv -- model.stl
 
 # 自适应质量压力测试
 cargo run -p rc3d-examples --example adaptive_stress_test
@@ -67,8 +70,9 @@ crates/
 ├── rc3d-pdf/        — 3D PDF 导出（U3D）
 ├── rc3d-engine-api/ — Engine 门面（窗口、相机、渲染、合成器）
 ├── rc3d-editor/     — 编辑器库（键位、命令、应用、Fluent UI）
-├── rc3d-examples/   — 演示应用（51 个示例）
+├── rc3d-examples/   — 演示应用（示例）
 ├── rc3d-studio/     — 桌面编辑器宿主（工作区、i18n、案例库）
+├── copusv/          — 桌面 3D 几何模型查看器（Mayo 风格）
 └── rc3d-cli-editor/ — 终端编辑器
 ```
 
@@ -171,7 +175,7 @@ fn main() {
 | 渲染 | `pbr_scene`, `pbr_materials`, `pbr_variant_viewer`, `render_features`, `render_effects`, `material_variants`, `instancing`, `wboit_demo` |
 | 光照 | `area_light`, `light_linking`, `shadow_demo`, `reflection` |
 | 相机 | `stereo_camera`, `walk_camera` |
-| 导入 | `import_viewer` |
+| 导入 | 桌面查看器位于 `copusv` crate |
 | 动画 | `animation_demo`, `animation_control_panel`, `blend_animation` |
 | 编辑器 | `selection_set`, `picking`, `markup_dimensions`, `annotation_edit` |
 | 引擎 | `engines_demo`, `scripted_scene` |

@@ -257,6 +257,8 @@ pub(super) fn encode_film(
                 ctx.solid_order,
                 ctx.mesh_handles,
                 &scene_pl,
+                ctx.scene_vp,
+                ctx.scene_vp.inverse(),
             );
         }
     }
@@ -454,6 +456,7 @@ pub(super) fn encode_film(
     // Transparent pass: sorted draw calls with alpha blend pipeline.
     // Deferred until draw_call_mesh() wiring is complete.
 
+    let ti_post = renderer.gpu_timer.begin(&mut encoder, "PostProcess");
     if use_ldr_smaa {
         if let Some(edge_view) = renderer.gpu.smaa_edge_view.as_ref() {
             pass_post::pass_smaa_ldr_to_swapchain(
@@ -485,8 +488,6 @@ pub(super) fn encode_film(
             ctx.bg_color,
         );
     }
-
-    let ti_post = renderer.gpu_timer.begin(&mut encoder, "PostProcess");
     if renderer.hdr_post_processing {
         pass_post::encode_post_processing(
             renderer,

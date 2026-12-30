@@ -1,5 +1,8 @@
 .claude/**
 target/**
+examples/**
+openspec/**
+recordings/**
 cache/**
 .cursor/
 pipeline_cache.bin

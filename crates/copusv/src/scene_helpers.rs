@@ -28,41 +28,111 @@ pub(crate) fn collect_refine_targets(
 }
 
 pub(crate) fn insert_animation_root(graph: &mut SceneGraph) -> NodeId {
+    let old_roots: Vec<NodeId> = graph.roots().to_vec();
     let scene_root = graph.add_root(NodeData::Separator(SeparatorNode));
-    graph.add_child(scene_root, NodeData::Transform(TransformNode::default()));
-    let old_roots: Vec<NodeId> = graph
-        .roots()
-        .iter()
-        .copied()
-        .filter(|r| *r != scene_root)
-        .collect();
-
-    fn clone_subtree(src: &SceneGraph, dst: &mut SceneGraph, src_id: NodeId, parent: NodeId) {
-        let Some(src_entry) = src.get(src_id) else {
-            return;
-        };
-        let new_id = dst.add_child(parent, src_entry.data.clone());
-        if let Some(dst_entry) = dst.get_mut(new_id) {
-            dst_entry.name = src_entry.name.clone();
-            dst_entry.display_mode = src_entry.display_mode;
-        }
-        for &child in &src_entry.children {
-            clone_subtree(src, dst, child, new_id);
-        }
-    }
-
-    let snapshot = std::mem::take(graph);
-    let mut rebuilt = SceneGraph::new();
-    let rebuilt_scene_root = rebuilt.add_root(NodeData::Separator(SeparatorNode));
-    let rebuilt_anim_root = rebuilt.add_child(
-        rebuilt_scene_root,
-        NodeData::Transform(TransformNode::default()),
-    );
+    let anim_root = graph.add_child(scene_root, NodeData::Transform(TransformNode::default()));
     for root in old_roots {
-        clone_subtree(&snapshot, &mut rebuilt, root, rebuilt_anim_root);
+        let insert_at = graph.get(anim_root).map_or(0, |e| e.children.len());
+        graph.reparent(root, Some(anim_root), insert_at);
     }
-    *graph = rebuilt;
-    rebuilt_anim_root
+    graph.reparent(scene_root, None, 0);
+    anim_root
+}
+
+fn node_has_geometry(graph: &SceneGraph, node: NodeId) -> bool {
+    let Some(entry) = graph.get(node) else {
+        return false;
+    };
+    match &entry.data {
+        NodeData::Coordinate3(_)
+        | NodeData::IndexedFaceSet(_)
+        | NodeData::Cube(_)
+        | NodeData::Sphere(_)
+        | NodeData::Cone(_)
+        | NodeData::Cylinder(_)
+        | NodeData::Torus(_)
+        | NodeData::Triangle(_)
+        | NodeData::BatchedMesh(_) => true,
+        NodeData::PerspectiveCamera(_)
+        | NodeData::OrthographicCamera(_)
+        | NodeData::DirectionalLight(_)
+        | NodeData::PointLight(_)
+        | NodeData::SpotLight(_)
+        | NodeData::HemisphereLight(_)
+        | NodeData::LightProbe(_)
+        | NodeData::Material(_) => false,
+        _ => entry
+            .children
+            .iter()
+            .any(|&child| node_has_geometry(graph, child)),
+    }
+}
+
+/// Insert `ExplodedView` nodes so geometry parts of each model root explode
+/// radially from the scene center while cameras, lights and materials stay put.
+pub(crate) fn insert_exploded_view_root(
+    graph: &mut SceneGraph,
+    anim_root: NodeId,
+    center: Vec3,
+) -> Vec<NodeId> {
+    let roots: Vec<NodeId> = graph
+        .children(anim_root)
+        .map(|list| list.to_vec())
+        .unwrap_or_default();
+    let mut ev_nodes = Vec::new();
+    for root in roots {
+        if !node_has_geometry(graph, root) {
+            continue;
+        }
+        if matches!(graph.get(root).map(|e| &e.data), Some(NodeData::Separator(_))) {
+            // Flat assembly container (STEP root has one shape node per part):
+            // explode the shape children under a dedicated ExplodedView node.
+            let local_center = graph
+                .get(root)
+                .and_then(|e| e.data.local_matrix())
+                .map(|m| m.inverse().transform_point3(center))
+                .unwrap_or(center);
+            let ev = graph.add_child(
+                root,
+                NodeData::ExplodedView(ExplodedViewNode {
+                    direction: Vec3::ZERO,
+                    factor: 0.0,
+                    center: local_center,
+                }),
+            );
+            if let Some(entry) = graph.get_mut(ev) {
+                entry.name = Some("ExplodedView".to_string());
+            }
+            let parts: Vec<NodeId> = graph
+                .children(root)
+                .map(|list| {
+                    list.iter()
+                        .copied()
+                        .filter(|&c| c != ev && node_has_geometry(graph, c))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (index, part) in parts.into_iter().enumerate() {
+                graph.reparent(part, Some(ev), index);
+            }
+            ev_nodes.push(ev);
+        } else {
+            let ev = graph.add_child(
+                anim_root,
+                NodeData::ExplodedView(ExplodedViewNode {
+                    direction: Vec3::ZERO,
+                    factor: 0.0,
+                    center,
+                }),
+            );
+            if let Some(entry) = graph.get_mut(ev) {
+                entry.name = Some("ExplodedView".to_string());
+            }
+            graph.reparent(root, Some(ev), 0);
+            ev_nodes.push(ev);
+        }
+    }
+    ev_nodes
 }
 
 pub(crate) fn attach_import_debug_overlay(

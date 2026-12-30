@@ -57,6 +57,9 @@ pub(super) fn pass_hidden_edges(
     pass.set_stencil_reference(0);
     pass.set_pipeline(&scene_pl.edge_overlay_hidden);
 
+    let clip_planes = super::pass_edge::clip_planes_for_uniforms(&renderer.frame.clip_planes);
+    let clip_count = [renderer.frame.clip_planes.len().min(6) as f32, 0.0, 0.0, 0.0];
+
     let mut last_bound_edge_mesh = None;
     for (i, dc) in ctx.visible.iter().enumerate() {
         if !dc.appearance().wants_hidden_dashes() {
@@ -67,8 +70,8 @@ pub(super) fn pass_hidden_edges(
             mvp: dc.mvp.to_cols_array_2d(),
             color: renderer.hidden_edge_color,
             model: dc.model_matrix.to_cols_array_2d(),
-            clip_planes: [[0.0; 4]; 6],
-            clip_count: [0.0, 0.0, 0.0, 0.0],
+            clip_planes,
+            clip_count,
             ..Default::default()
         };
         let Some(offset) = renderer.gpu.flat_pool.push_flat(&uniforms) else {

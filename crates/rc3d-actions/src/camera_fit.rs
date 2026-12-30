@@ -1,3 +1,4 @@
+use rc3d_core::aabb::Aabb;
 use rc3d_core::math::{Mat4, Vec3};
 use rc3d_core::NodeId;
 use rc3d_scene::{NodeData, SceneGraph};
@@ -58,14 +59,50 @@ pub fn fit_camera_to_scene(
         center + dir * distance
     });
 
-    let near = (distance * 0.001).max(0.01);
-    let far = (distance * 20.0).max(100.0);
+    let (near, far) = clip_planes_for_bounds(eye, center, distance, &bbox);
 
     for &root in graph.roots().to_vec().iter() {
         apply_camera_fit_recursive(graph, root, eye, center, near, far);
     }
 
     (center, distance)
+}
+
+fn clip_planes_for_bounds(eye: Vec3, target: Vec3, distance: f32, bbox: &Aabb) -> (f32, f32) {
+    let fallback_near = (distance * 0.001).max(0.01);
+    let fallback_far = (distance * 20.0).max(100.0);
+    let mut forward = target - eye;
+    if forward.length_squared() < 1.0e-12
+        || !bbox.min.x.is_finite()
+        || !bbox.max.x.is_finite()
+        || bbox.min.x > bbox.max.x
+    {
+        return (fallback_near, fallback_far);
+    }
+    forward = forward.normalize();
+    let mut min_d = f32::MAX;
+    let mut max_d = f32::MIN;
+    for ix in 0..2 {
+        let x = if ix == 0 { bbox.min.x } else { bbox.max.x };
+        for iy in 0..2 {
+            let y = if iy == 0 { bbox.min.y } else { bbox.max.y };
+            for iz in 0..2 {
+                let z = if iz == 0 { bbox.min.z } else { bbox.max.z };
+                let depth = (Vec3::new(x, y, z) - eye).dot(forward);
+                min_d = min_d.min(depth);
+                max_d = max_d.max(depth);
+            }
+        }
+    }
+    let span = bbox.size().length().max(1.0);
+    let pad = (span * 0.02).max(0.05);
+    let near = if min_d > pad {
+        (min_d - pad).max(0.01)
+    } else {
+        fallback_near.min(pad).max(0.01)
+    };
+    let far = (max_d + pad).max(near + pad).max(fallback_far);
+    (near, far)
 }
 
 fn read_first_camera_fov(graph: &SceneGraph) -> Option<f32> {

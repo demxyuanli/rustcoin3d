@@ -145,7 +145,7 @@ pub struct GeometryEdgeSet {
 | `angle_tol` | `0.05` | 相邻采样最大法线偏差（弧度） |
 | `pixel_error_target` | `0.75` | 曲线/曲面屏幕空间误差目标（像素） |
 | `max_depth` | `8` | 递归细分最大深度 |
-| `normal_crease_deg` | `45.0` | 三角形网格法线拆分折痕角 |
+| `normal_crease_deg` | `60.0` | 三角形网格法线拆分折痕角 |
 | `feature_crease_deg` | `30.0` | 三角形网格特征边提取折痕角 |
 
 `FidelityPolicy::cache_key()` 对所有参数做稳定哈希。
@@ -255,7 +255,7 @@ pub struct GeometrySpecKey {
 
 | API | 说明 |
 |---|---|
-| `MeshSpecOptions { crease_angle_deg, feature_crease_angle_deg, feature_edges, wire_edges }` | 网格转 spec 的选项，默认值 45° / 30° |
+| `MeshSpecOptions { crease_angle_deg, feature_crease_angle_deg, feature_edges, wire_edges }` | 网格转 spec 的选项，默认值 60° / 30° |
 | `mesh_to_geometry_spec(&TriangleMesh, GeometryFidelity, &MeshSpecOptions) -> GeometrySpec` | 生成规范文档；`ExactAnalytic/Authored` 不重算法线，`CreaseSplit` 按折痕角拆分；显式边优先，否则从焊接拓扑提取；bounds、parts 之外的字段完整填充 |
 | `geometry_spec_to_triangle_mesh(&GeometrySpec) -> Result<TriangleMesh, GeometrySpecError>` | 反向数据适配器，供 CPU 消费者/导出使用；保留法线/UV/切线，零法线回退计算值 |
 
@@ -298,7 +298,7 @@ STL / OBJ / glTF / FBX 导入器在导入时构建并附加 spec；OBJ 保留 `v
 
 | API | 说明 |
 |---|---|
-| `StepDeflection::{Prs3dHeuristic, Absolute, BBoxRelative}` / `resolve_step_deflection(mode, &TopoShape)` | 偏差模式与单形状求值；`Prs3dHeuristic` 对应 OCCT `Prs3d::GetDeflection`；角偏差由 `StepImportOptions::angular_deflection_deg`（默认 20°，OCCT `DeviationAngle` / Mayo Normal）控制，边折线按 `CurveTessellator` 取该角度的一半 |
+| `StepDeflection::{Prs3dHeuristic, Absolute, BBoxRelative}` / `resolve_step_deflection(mode, &TopoShape)` | 偏差模式与单形状求值；`Prs3dHeuristic` 对应 OCCT `Prs3d::GetDeflection`，场景导入按整个模型包围盒统一解析（与 Mayo 对顶层自由形状标签求值一致，不逐部件加密）；角偏差由 `StepImportOptions::angular_deflection_deg`（默认 20°，OCCT `DeviationAngle` / Mayo Normal）控制，边折线按 `CurveTessellator` 取该角度的一半 |
 | `StepImportOptions` | `deflection`、`angular_deflection_deg`（角度偏差，度，范围 `(0, 180)`，默认 `DEFAULT_STEP_ANGULAR_DEFLECTION_DEG = 20.0`）、`refinement_mode`、`edge_dedup_tolerance`、`preserve_styles`、`double_sided`、`fallback_style_color` / `fallback_metallic` / `fallback_roughness`；`validate()` 校验范围，支持 serde |
 | `parse_step_model(path) -> Result<BRepModel, StepError>` | 解析并保留 `BRepModel` / `TopoShape` / XCAF 样式 |
 | `convert_shape_to_geometry_spec` / `convert_shape_with_deflection` | 裸 `TopoShape` 转换（无 XCAF 样式，使用回退样式） |
@@ -307,11 +307,11 @@ STL / OBJ / glTF / FBX 导入器在导入时构建并附加 spec；OBJ 保留 `v
 | `convert_model_shape_to_geometry_spec` / `convert_model_shape_with_deflection` | 保留 XCAF 面样式与材质调色板，可由调用方传入统一偏差 |
 | `ConvertedShape { spec, materials, stats }` / `into_indexed_face_set()` | 转换结果、材质调色板、`ShapeConversionStats`（缺失面、顶点/三角形/parts/材质、`EdgeStats`、分阶段耗时） |
 | `parse_step_file_with_session(path, StepRefinementOptions) -> (SceneGraph, StepRefinementSession)` | 一次解析同时得到 `ScreenSpace` 初始场景与持有内核形状的细化会话 |
-| `StepRefinementSession::{from_model, from_shape, from_shape_with_styles}` | 以模型、单一形状或带 `ShapeStyleSnapshot` 的轮廓构建会话；解析并缓存基础偏差（模型级与 `parse_step_file_with_options` 一致）与每形状包围盒中心锚点；`preserve_styles=true` 时细化保留面材质槽 |
-| `StepRefinementSession::refine_request(spec_id, &GeometrySpecRequest)` | 经 `GeometrySpecRequest::screen_space_deflection` 求新偏差后调用同一转换实现，返回带 `ScreenSpace` 与确定性 `source_revision` 的 `ConvertedShape` |
+| `StepRefinementSession::{from_model, from_shape, from_shape_with_styles}` | 以模型、单一形状或带 `ShapeStyleSnapshot` 的轮廓构建会话；解析并缓存基础偏差（`from_model` 按模型整体包围盒解析，与 `parse_step_file_parts` 一致）与每形状包围盒中心锚点；`preserve_styles=true` 时细化保留面材质槽 |
+| `StepRefinementSession::refine_request(spec_id, &GeometrySpecRequest)` | 经 `GeometrySpecRequest::screen_space_deflection` 求新线性偏差后调用同一转换实现，返回带 `ScreenSpace` 与确定性 `source_revision` 的 `ConvertedShape` |
 | `StepRefinementSession::handle_request(&GeometrySpecRequestDocument)` | 传输层入口：请求文档直接转换为 `GeometrySpecResponseDocument` |
 | `StepRefinementOptions { import, min_deflection_scale, anchor_override }` | 会话配置，支持 serde 与 `validate()` |
-| `screen_space_step_deflection` / `step_refinement_revision` | 偏差与 revision 的公开纯函数 |
+| `screen_space_step_deflection` / `step_refinement_revision` | 线性偏差与 revision 的公开纯函数 |
 
 ## 4. 渲染侧消费 API（`rc3d-render`）
 

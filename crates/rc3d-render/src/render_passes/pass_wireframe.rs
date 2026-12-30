@@ -1,4 +1,6 @@
-use super::pass_edge::{EDGE_AA_FEATHER_PX, EDGE_HALF_WIDTH_MIN_PX, EDGE_HALF_WIDTH_SCALE};
+use super::pass_edge::{
+    EDGE_AA_FEATHER_PX, EDGE_HALF_WIDTH_MIN_PX, EDGE_HALF_WIDTH_SCALE, clip_planes_for_uniforms,
+};
 use super::PassContext;
 use crate::gpu_resource::EdgeLineKind;
 use crate::vertex::LineUniforms;
@@ -38,6 +40,8 @@ pub(super) fn pass_wireframe(
     let half_width_px =
         (renderer.feature_edge_width * EDGE_HALF_WIDTH_SCALE).max(EDGE_HALF_WIDTH_MIN_PX);
     let aa_px = EDGE_AA_FEATHER_PX;
+    let clip_planes = clip_planes_for_uniforms(&renderer.frame.clip_planes);
+    let clip_count = [renderer.frame.clip_planes.len().min(6) as f32, 0.0, 0.0, 0.0];
 
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Wireframe Pass (AA)"),
@@ -77,6 +81,9 @@ pub(super) fn pass_wireframe(
             mvp: dc.mvp.to_cols_array_2d(),
             color: renderer.wireframe_edge_color,
             line_params: [half_width_px, aa_px, viewport_w, viewport_h],
+            model: dc.model_matrix.to_cols_array_2d(),
+            clip_planes,
+            clip_count,
         };
         if let Some(offset) = renderer.gpu.line_pool.push_line(&line_uniforms) {
             pass.set_bind_group(0, renderer.gpu.line_pool.bind_group(), &[offset]);
@@ -91,12 +98,22 @@ pub(super) fn pass_wireframe(
                 false
             };
             if !drawn {
-                renderer.bind_and_draw_expanded_edges(
+                let drew = renderer.bind_and_draw_expanded_edges(
                     &mut pass,
                     dc,
                     ctx.mesh_handles[i],
                     EdgeLineKind::WireframeFull,
                 );
+                if !drew {
+                    pass.set_pipeline(&pl.edge_overlay);
+                    renderer.bind_and_draw_edges(
+                        &mut pass,
+                        dc,
+                        ctx.mesh_handles[i],
+                        EdgeLineKind::WireframeFull,
+                    );
+                    pass.set_pipeline(&pl.edge_overlay_aa);
+                }
                 last_bound_edge_mesh = None;
             }
         }

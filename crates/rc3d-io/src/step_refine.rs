@@ -126,10 +126,18 @@ pub fn parse_step_file_with_session(
     path: &Path,
     options: StepRefinementOptions,
 ) -> Result<(SceneGraph, StepRefinementSession), StepError> {
+    parse_step_file_with_session_progress(path, options, &|_, _| {})
+}
+
+pub fn parse_step_file_with_session_progress(
+    path: &Path,
+    options: StepRefinementOptions,
+    progress: crate::ImportProgress<'_>,
+) -> Result<(SceneGraph, StepRefinementSession), StepError> {
     options.validate()?;
     let mut import = options.import.clone();
     import.refinement_mode = RefinementMode::ScreenSpace;
-    let (graph, model) = parse_step_file_parts(path, &import)?;
+    let (graph, model) = parse_step_file_parts(path, &import, progress)?;
     let session = StepRefinementSession::from_model(model, options)?;
     Ok((graph, session))
 }
@@ -162,7 +170,7 @@ impl StepRefinementSession {
     /// Build a session over every shape of a parsed STEP model.
     ///
     /// The base deflection is resolved once from the whole model compound, the
-    /// same way `parse_step_file_with_options` resolves it, so refinement never
+    /// same way `parse_step_file_parts` resolves it, so refinement never
     /// coarsens beyond the initially imported geometry. Shape spec ids match
     /// [`step_shape_spec_id`](crate::step::step_shape_spec_id) for each shape
     /// index.
@@ -319,8 +327,7 @@ impl StepRefinementSession {
         if let Some(converted) = converted.as_mut() {
             converted.spec.spec_id = spec_id;
             converted.spec.refinement = RefinementMode::ScreenSpace;
-            converted.spec.source_revision =
-                step_refinement_revision(spec_id, request, deflection);
+            converted.spec.source_revision = step_refinement_revision(spec_id, request, deflection);
             converted.spec.invalidate_key_cache();
         }
         Ok(converted)

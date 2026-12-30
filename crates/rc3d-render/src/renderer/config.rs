@@ -286,6 +286,28 @@ impl Renderer {
         self.feature_edge_width = width.clamp(0.5, 6.0);
     }
 
+    /// RGBA for section cut-contour lines. Default: near-black charcoal.
+    pub fn set_section_contour_color(&mut self, rgba: [f32; 4]) {
+        self.section_contour_color = rgba;
+    }
+
+    /// Core width in pixels for section cut-contour lines (0.5..=6.0). Default: 1.0.
+    pub fn set_section_contour_width(&mut self, width: f32) {
+        self.section_contour_width = width.clamp(0.5, 6.0);
+    }
+
+    /// Toggle section cut-contour lines around section caps. Default: true.
+    pub fn set_section_contours_enabled(&mut self, enabled: bool) {
+        self.section_contours_enabled = enabled;
+    }
+
+    /// Use each cut part's own material color for section caps (Mayo-style
+    /// `SetUseObjectMaterial(true)`). When false, the section cap style color
+    /// tints every part uniformly.
+    pub fn set_section_cap_object_material(&mut self, enabled: bool) {
+        self.section_cap_use_object_material = enabled;
+    }
+
     /// RGBA for full wireframe overlay edges (F5). Default: dark blue.
     pub fn set_wireframe_edge_color(&mut self, rgba: [f32; 4]) {
         self.wireframe_edge_color = rgba;
@@ -407,7 +429,9 @@ impl Renderer {
 
     /// Enable or disable the CSM shadow pass. OCCT CAD viewers shade with a
     /// camera headlight and no shadow maps; turn this off to match that look.
+    /// The explicit toggle persists across per-frame CAD tier re-application.
     pub fn set_shadows_enabled(&mut self, enabled: bool) {
+        self.shadow_override = Some(enabled);
         self.tier_wants_shadow = enabled;
     }
 

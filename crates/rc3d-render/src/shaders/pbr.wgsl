@@ -378,8 +378,12 @@ fn sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 }
 
 /// Core PBR shading logic. Shared by `fs_main` and `fs_main_wboit`.
+/// `is_front` is the rasterized primitive facing (`@builtin(front_facing)`);
+/// two-sided lighting must follow geometry winding rather than the interpolated
+/// vertex normal, which legitimately crosses 90 degrees to the view at grazing
+/// silhouette fragments on smooth curved surfaces.
 /// Returns (color, alpha) as a vec4.
-fn pbr_shade(in: VertexOutput) -> vec4<f32> {
+fn pbr_shade(in: VertexOutput, is_front: bool) -> vec4<f32> {
     let clip_count = i32(u.clip_count.x);
     for (var i = 0; i < clip_count; i = i + 1) {
         let plane = u.clip_planes[i];
@@ -391,10 +395,9 @@ fn pbr_shade(in: VertexOutput) -> vec4<f32> {
 
     let v = normalize(u.camera_pos.xyz - in.world_pos);
 
-    // Two-sided lighting: flip geometry normal when facing away from camera.
+    // Two-sided lighting: flip geometry normal only for back-facing primitives.
     let N_raw = normalize(in.world_normal);
-    let front_facing = dot(N_raw, v) >= 0.0;
-    let N = select(-N_raw, N_raw, front_facing);
+    let N = select(-N_raw, N_raw, is_front);
     var n = N;
 #ifdef HAS_NORMAL_MAP
     let T = orthogonal_tangent(N, in.world_tangent.xyz);
@@ -695,8 +698,11 @@ fn pbr_shade(in: VertexOutput) -> vec4<f32> {
 }
 
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return pbr_shade(in);
+fn fs_main(
+    in: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> @location(0) vec4<f32> {
+    return pbr_shade(in, is_front);
 }
 
 // WBOIT (Weighted Blended OIT) output: two render targets.
@@ -709,8 +715,11 @@ struct WboitOutput {
 }
 
 @fragment
-fn fs_main_wboit(in: VertexOutput) -> WboitOutput {
-    let result = pbr_shade(in);
+fn fs_main_wboit(
+    in: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> WboitOutput {
+    let result = pbr_shade(in, is_front);
     let color = result.rgb;
     let alpha = result.a;
 

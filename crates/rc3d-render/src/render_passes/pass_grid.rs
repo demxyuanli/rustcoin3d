@@ -216,24 +216,40 @@ pub fn pass_gizmo_lines(
     renderer: &mut crate::renderer::Renderer,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
-    depth_view: &wgpu::TextureView,
     vp: Mat4,
-    depth_reversed_z: bool,
+    _depth_reversed_z: bool,
 ) {
-    if renderer.gizmo_line_batches.is_empty() {
+    if renderer.gizmo_line_batches.is_empty() && renderer.gizmo_triangle_batches.is_empty() {
         return;
     }
     let batches = renderer.gizmo_line_batches.clone();
+    let triangle_batches = renderer.gizmo_triangle_batches.clone();
     let mvp = vp.to_cols_array_2d();
 
-    let mut pass = begin_overlay_pass(encoder, "Gizmo Overlay", view, depth_view);
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Gizmo Overlay"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
     renderer.apply_scene_viewport(&mut pass);
-    let grid_pl = if depth_reversed_z {
-        &renderer.gpu.pipelines.grid_lines_reverse
-    } else {
-        &renderer.gpu.pipelines.grid_lines_forward
-    };
-    pass.set_pipeline(grid_pl);
+    if !triangle_batches.is_empty() {
+        pass.set_pipeline(&renderer.gpu.pipelines.overlay_triangles);
+        for (tris, color) in triangle_batches {
+            push_flat_draw(renderer, &mut pass, mvp, color, &tris);
+        }
+    }
+    pass.set_pipeline(&renderer.gpu.pipelines.overlay_lines);
 
     for (lines, color) in batches {
         push_flat_draw(renderer, &mut pass, mvp, color, &lines);
